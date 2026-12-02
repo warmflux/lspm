@@ -102,6 +102,9 @@ pub fn install(
 
     // 3. 下载（复用缓存时先确认文件存在且非空）
     var need_download = true;
+    // 缓存里躺着的旧文件校验不过，说明上下文已经变了（换版本了、或者上次下坏了），
+    // 同名的 .part 更不可信，一并丢掉。首次下载则保留续传能力。
+    var cache_dirty = false;
     if (opts.reuse_cache and fsutil.exists(io, cache_path)) {
         const size = fileSize(io, cache_path) catch 0;
         if (size > 0) {
@@ -110,7 +113,10 @@ pub fn install(
             if (expected) |want| {
                 const got = download.fileSha256Hex(io, cache_path) catch null;
                 cache_ok = got != null and std.mem.eql(u8, &got.?, want);
-                if (!cache_ok) try out.print("  cache 校验失败，重新下载\n", .{});
+                if (!cache_ok) {
+                    cache_dirty = true;
+                    try out.print("  cache 校验失败，重新下载\n", .{});
+                }
             }
             if (cache_ok) {
                 need_download = false;
@@ -119,7 +125,10 @@ pub fn install(
         }
     }
     if (need_download) {
-        try download.fetchToFile(io, gpa, dl_url, cache_path, expected, 3, opts.proxy, out);
+        // --no-cache 不只是「不复用缓存」，连半截的 .part 也要清掉，
+        // 否则会拿着旧残片去续传，白白耗光重试次数
+        const discard_partial = !opts.reuse_cache or cache_dirty;
+        try download.fetchToFile(io, gpa, dl_url, cache_path, discard_partial, expected, 3, opts.proxy, out);
         try out.print("  downloaded {d} bytes\n", .{try fileSize(io, cache_path)});
     }
 

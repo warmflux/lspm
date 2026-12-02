@@ -73,11 +73,16 @@ const ua_headers = [_]std.http.Header{
 ///
 /// 实际写入的是 `dest_path.part`，校验通过后才原子改名成 `dest_path`：
 /// 这样半截文件永远不会被当成「已下载好的缓存」复用，也支持中断后续传。
+///
+/// `discard_partial` 为真时先删掉旧 `.part` 再下（`--no-cache` 走这条路）。
+/// 残片名只取资产名、不含版本，跨版本可能串味：一个来路不明的半截文件
+/// 会让续传分支反复拿到错位内容，三次重试全部耗尽才报 `RangeNotHonored`。
 pub fn fetchToFile(
     io: Io,
     gpa: std.mem.Allocator,
     url: []const u8,
     dest_path: []const u8,
+    discard_partial: bool,
     expected_sha256: ?[]const u8,
     retries: u8,
     proxy: ?[]const u8,
@@ -85,6 +90,8 @@ pub fn fetchToFile(
 ) !void {
     const part_path = try std.fmt.allocPrint(gpa, "{s}.part", .{dest_path});
     defer gpa.free(part_path);
+
+    if (discard_partial) deleteQuiet(io, part_path);
 
     var attempt: u8 = 0;
     while (attempt < retries) : (attempt += 1) {
