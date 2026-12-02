@@ -1,0 +1,19 @@
+# Zed 从 v0.204 起把 basedpyright 作为默认的 Python 语言服务器（pyright 降为
+# 默认关闭的可选项），所以这里按 basedpyright 登记，别用 pyright 顶替。
+#
+# npm 包 basedpyright 同时导出四个 bin（pyright / basedpyright /
+# pyright-langserver / basedpyright-langserver），都指向同一份代码；
+# 编辑器要的是 *-langserver 那个。
+name: basedpyright
+display_name: BasedPyright
+os_support: [linux]
+install_type: npm-install
+repo: DetachHead/basedpyright
+package: basedpyright
+asset_template: ""
+binary_path: "basedpyright-langserver"
+checksum_type: none
+default_args: [--stdio]
+# 和 pyright-langserver 一样没有版本开关：传 --version 只会得到
+# "Connection input stream is not set" 并退出 1，doctor 只能做静态校验。
+probe: none

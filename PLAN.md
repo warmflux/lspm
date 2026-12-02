@@ -519,8 +519,10 @@ lspm resolve gopls --format json
 | 进阶：自定义 registry | ✅ | `~/.lspm/registry/*.yaml` 按 name 覆盖内置；坏文件只告警不阻断 |
 | 进阶：`.gz` 单文件 | ✅ | 支持非 tar 的 gzip 资产（解压后即二进制），据此新增 rust-analyzer |
 | 进阶：`lock --rebuild` | ✅ | 扫描 `servers/` 从磁盘重建丢失的记录，缓存还在则复算 sha256 |
+| 进阶：`npm-install` | ✅ | `npm install --prefix <tmp>` + 读包 `package.json` 取版本；据此纳入 bashls / pyright / basedpyright |
+| 进阶：`link` 稳定入口 | ✅ | `~/.lspm/bin/<name>` → 当前版本二进制的软链接，给编辑器配置用；install/uninstall/upgrade/lock 后自动重建 |
 
-测试：`zig build test` 110/110 通过（Debug，含 `std.testing.allocator` 泄漏检查）。
+测试：`zig build test` 113/113 通过（Debug，含 `std.testing.allocator` 泄漏检查）。
 
 端到端实测（2026-12-02，`LSPM_HOME=<项目>/.e2e/home`）：
 
@@ -546,6 +548,47 @@ Shell 补全实测：`completions bash` 通过 `bash -n` 语法检查；模拟 T
 npm-install 实测：`bash-language-server` → `5.8.1`、`pyright` → `1.1.414`，产物落在 `servers/<name>@<ver>/node_modules/.bin/<name>`；`list` 显示 VALID=yes；`doctor` 两者均 OK（pyright 走 `probe: none` 静态校验，因为它传 `--version` 只会得到 "Connection input stream is not set" 并退出 1）；删掉 `lock.json` 后 `lock --rebuild` 能凭目录结构恢复两条记录，且 sha256 与原锁**逐字节一致**；`upgrade --dry-run` 走 `npm view` 正确报「已是最新」。
 Neovim 端到端实测：`clangd` / `gopls` / `lua_ls` / `rust_analyzer` / `bashls` / `pyright` 六个 server 的 `cmd` 全部指向 `~/.lspm/...`，`initialized=true`，`textDocument/documentSymbol` 分别返回 3/3/3/3/2/2 个符号（clangd/gopls/lua_ls/rust_analyzer 的 `server_info` 分别自报 23.1.0 / v0.24.0 / sumneko.lua 3.19.2 / 0.3.3138-standalone）。
 
+### 编辑器集成：为什么需要 `~/.lspm/bin`
+
+编辑器的 LSP 配置只接受一条**绝对路径**，而 `servers/<name>@<ver>/…` 每次升级都会变。
+`lspm link` 把「当前版本」收敛成一条不变的路径：
+
+```
+~/.lspm/bin/<name>  ->  ~/.lspm/servers/<name>@<ver>/…   （符号链接）
+```
+
+`install` / `uninstall` / `upgrade` / `lock` 结束时都会自动重建，所以升级后
+编辑器配置不用动。实测 `lspm link` 输出 8 条入口，`env -i PATH=/usr/bin:/bin`
+（模拟不继承 shell 初始化的进程）下逐个发 LSP `initialize` 全部握手成功：
+
+| 入口 | capabilities | serverInfo |
+|---|---|---|
+| zls | 22 | zls 0.17.0 |
+| rust-analyzer | 27 | rust-analyzer 0.3.3138-standalone |
+| gopls | 24 | gopls v0.24.0 |
+| clangd | 31 | clangd 23.1.0 |
+| lua-language-server | 24 | sumneko.lua 3.19.2 |
+| bash-language-server | 11 | （未上报） |
+| pyright | 16 | （未上报） |
+| basedpyright | 21 | basedpyright 1.40.2 |
+
+**Zed（WSL 远程）**：远程模式下 LSP 进程跑在 WSL 里，且 WSL 侧的
+`~/.config/zed/settings.json`（server settings）优先级高于 Windows 侧配置，
+所以路径必须写在那里。实测日志确认切换生效：
+
+```
+切换前  binary path: "/home/warmflux/.local/share/zed/remote_extensions/work/zig/zls-0.17.0/zls"
+切换后  binary path: "/home/warmflux/.lspm/bin/zls"
+        "Starting ZLS      0.17.0 @ '/home/warmflux/.lspm/bin/zls'"
+```
+
+Zed 侧还关掉了自己的 LSP 获取行为：`rust-analyzer` 加
+`ignore_system_version: true`（不再查 PATH、不再下载自带版本）、
+`suggest_extensions: false`、`auto_install_extensions: {}`、
+`auto_update_extensions` 里把 lua/zig/java/html/emmet 锁版本。
+唯一例外是 Java 的 `jdtls`：它不是单文件分发（带 Python 启动器的大压缩包），
+lspm registry 暂未纳入，仍由 java 扩展自行下载。
+
 `resolve` 实测：`lspm resolve zls` 输出可被 `python3 -c json.load` 解析，用户配置的 args/env/settings 全部生效；未安装的 `clangd` 输出 `install_valid:false` 且退出码 1。
 
 网络：`api.github.com` / `github.com` 直连正常，clangd 118 MB 约 37 秒（~3.1 MB/s）；偶发单次慢（lua-ls 曾 2 分 20 秒），重试即恢复。
@@ -556,7 +599,7 @@ Neovim 端到端实测：`clangd` / `gopls` / `lua_ls` / `rust_analyzer` / `bash
 
 1. **registry 目录移入 `src/`**：Zig 的 `@embedFile` 只能引用模块根目录内的文件，`src/registry/*.yaml` 才能编译期内嵌。
 2. **gopls 改走 `go install`**：`golang/tools` 的 GitHub release **不挂二进制资产**（assets=0，实测），已改为 `install_type: go-install` + `package: golang.org/x/tools/gopls`，安装到临时 `GOBIN` 后原子落位，版本从 `<bin> version` 输出末段解析。
-3. ~~pyright 未纳入 registry~~ → **已纳入**：新增 `install_type: npm-install`，走 `npm install --prefix <tmp> <pkg>@<ver>`，产物在 `node_modules/.bin/<name>`，版本直接读包自己的 `package.json`。pyright 与 bash-language-server 都已登记。代价是需要 node/npm 运行时，与「单二进制零依赖」的目标有冲突，所以它是可选项而非默认路径。
+3. ~~pyright 未纳入 registry~~ → **已纳入**：新增 `install_type: npm-install`，走 `npm install --prefix <tmp> <pkg>@<ver>`，产物在 `node_modules/.bin/<name>`，版本直接读包自己的 `package.json`。bash-language-server / pyright / basedpyright 都已登记（basedpyright 是 Zed v0.204 起的默认 Python server，pyright 只是默认关闭的可选项，故分开登记）。代价是需要 node/npm 运行时，与「单二进制零依赖」的目标有冲突，所以它是可选项而非默认路径。
 4. **新增 zls / lua-language-server 作为主力验证目标**：二者有稳定的 `.tar.xz` / `.tar.gz` 资产，是当前最合适的回归用例；clangd 覆盖 `.zip` 分支。
 5. ~~zip 解压暂未实现~~ → **已支持**：`std.zip` 的 `getFilename` 已内置绝对路径与 `..` 校验，直接调用 `std.zip.extract` 即可；clangd 现已可装（registry 的 `binary_path` 需注意上游用下划线 `clangd_{{version}}/bin/clangd`）。
 6. ~~SHA256 只记录不比对~~ → **已改为强校验**：一次 `/releases/{latest|tags/<tag>}` 调用同时取 tag 与 `assets[].digest`，下载后必须与 `sha256:<hex>` 匹配，不匹配则重试、最终失败；缓存命中时同样校验，脏缓存会被丢弃重下。老仓库若无 digest 字段则降级为「仅记录本地哈希」并打印提示。
@@ -576,6 +619,7 @@ Neovim 端到端实测：`clangd` / `gopls` / `lua_ls` / `rust_analyzer` / `bash
 | 非 Linux 平台 | `platform.Os` 只有 `.linux`；macOS / Windows 未支持 |
 | arm64 实测 | 代码路径完整（`arch_map`），但只在 x86_64 上跑过 |
 | `build-from-source` | 真正需要编译的 LSP（`cargo install` 类）；npm 已由 `npm-install` 覆盖 |
+| `jdtls` | Java 语言服务器不是单文件分发（带 Python 启动器的大压缩包），暂未纳入 registry |
 | `doctor` 并行探测 | 现在是串行 5 秒超时，LSP 多时偏慢 |
 | zsh / fish 补全校验 | 本机未装这两个 shell，生成脚本只做了内容检查 |
 
@@ -588,4 +632,5 @@ Neovim 端到端实测：`clangd` / `gopls` / `lua_ls` / `rust_analyzer` / `bash
 > 工作区局部配置（`.lspm.yaml` 向上查找 + 三层合并）、
 > Shell 补全（bash / zsh / fish）、断点续传（`Range` + `.part`）、
 > 自定义 registry 覆盖、`.gz` 单文件资产、`lock --rebuild`（含 npm 软链接二进制）、
+> `link` 稳定入口（`~/.lspm/bin`，供编辑器配置）、
 > 版本号 `v` 前缀自动重试与准确的错误提示。

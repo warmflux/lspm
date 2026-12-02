@@ -107,6 +107,7 @@ pub const sources = [_]Source{
     .{ .name = "rust-analyzer", .yaml = @embedFile("registry/rust-analyzer.yaml") },
     .{ .name = "bash-language-server", .yaml = @embedFile("registry/bash-language-server.yaml") },
     .{ .name = "pyright", .yaml = @embedFile("registry/pyright.yaml") },
+    .{ .name = "basedpyright", .yaml = @embedFile("registry/basedpyright.yaml") },
 };
 
 /// 所有内置 LSP 名（编译期生成）。
@@ -674,6 +675,14 @@ test "npm-install 条目字段自洽" {
     // npm-install 不下载 release 资产，不该有资产模板
     try testing.expectEqualStrings("", bashls.asset_template);
     try testing.expectEqualStrings("", pyright.asset_template);
+
+    // Zed 默认用 basedpyright，pyright 只是默认关闭的可选项，两者要分开登记
+    const bpr = try find(arena, "basedpyright");
+    try testing.expectEqual(InstallType.npm_install, bpr.install_type);
+    try testing.expectEqualStrings("basedpyright", bpr.package);
+    try testing.expectEqualStrings("basedpyright-langserver", bpr.binary_path);
+    try testing.expectEqualStrings("--stdio", bpr.default_args[0]);
+    try testing.expectEqual(ProbeMode.none, bpr.probe_mode);
 }
 
 test "install_type 解析与包管理器判定" {

@@ -15,6 +15,7 @@ const upgrade_mod = @import("upgrade.zig");
 const workspace = @import("workspace.zig");
 const completions_mod = @import("completions.zig");
 const rebuild_mod = @import("rebuild.zig");
+const link_mod = @import("link.zig");
 
 /// 程序版本号，随发布更新。
 pub const version = "0.1.0";
@@ -38,6 +39,7 @@ pub const usage_text =
     \\  resolve <name> [--format json]              解析 LSP 启动信息
     \\  uninstall <name>                            卸载 LSP
     \\  lock [--rebuild]                           校验锁文件；--rebuild 从 servers/ 恢复丢失记录
+    \\  link                                        重建 ~/.lspm/bin 稳定入口（给编辑器配路径用）
     \\  doctor [name]                               检查已安装 LSP 能否正常启动
     \\  upgrade [name] [--all] [--dry-run]          升级到上游最新版本
     \\  gc [--force]                                清理孤儿版本、残留临时目录与过期缓存
@@ -57,6 +59,7 @@ pub const Command = enum {
     resolve,
     uninstall,
     lock,
+    link,
     doctor,
     upgrade,
     gc,
@@ -75,7 +78,7 @@ pub const Command = enum {
     fn stage(self: Command) []const u8 {
         return switch (self) {
             .version, .help => "阶段一",
-            .install, .list, .uninstall, .lock => "阶段二",
+            .install, .list, .uninstall, .lock, .link => "阶段二",
             .resolve => "阶段四",
             .doctor, .upgrade, .gc, .completions => "进阶版",
         };
@@ -134,6 +137,7 @@ fn dispatch(ctx: Context, cmd: Command, rest: []const [:0]const u8) !u8 {
         .list => return cmdList(ctx),
         .uninstall => return cmdUninstall(ctx, rest),
         .lock => return cmdLock(ctx, rest),
+        .link => return cmdLink(ctx),
         .doctor => return cmdDoctor(ctx, rest),
         .upgrade => return cmdUpgrade(ctx, rest),
         .gc => return cmdGc(ctx, rest),
@@ -301,6 +305,7 @@ fn cmdInstall(ctx: Context, args: []const [:0]const u8) !u8 {
 
     try lock.put(meta.name, entry);
     try lock.save(ctx.io, ctx.gpa, lock_path);
+    try syncLinks(ctx, home, &lock);
 
     try ctx.out.print("✓ {s} {s} 安装完成\n", .{ meta.name, entry.version });
     return ExitCode.ok;
@@ -450,6 +455,7 @@ fn cmdUninstall(ctx: Context, args: []const [:0]const u8) !u8 {
     try fsutil.removeTree(ctx.io, entry.path);
     _ = lock.remove(target);
     try lock.save(ctx.io, ctx.gpa, lock_path);
+    try syncLinks(ctx, home, &lock);
 
     try ctx.out.print("✓ 已卸载 {s} {s}\n", .{ target, entry.version });
     return ExitCode.ok;
@@ -505,8 +511,49 @@ fn cmdLock(ctx: Context, args: []const [:0]const u8) !u8 {
     }
 
     try lock.save(ctx.io, ctx.gpa, lock_path);
+    try syncLinks(ctx, home, &lock);
     try ctx.out.print("✓ lock.json 已刷新，共 {d} 条记录\n", .{lock.count()});
     return ExitCode.ok;
+}
+
+// ---------------------------------------------------------------------------
+// link（稳定入口）
+// ---------------------------------------------------------------------------
+
+fn cmdLink(ctx: Context) !u8 {
+    const home = (try lspmHomeOrReport(ctx)) orelse return ExitCode.failure;
+    const lock = (try loadLockOrReport(ctx, home)) orelse return ExitCode.failure;
+
+    const r = try link_mod.refresh(ctx.arena, ctx.io, home, &lock);
+
+    for (r.skipped) |s| {
+        try ctx.err.print("  ! 跳过 {s}: {s}\n", .{ s.name, s.reason });
+    }
+    for (r.removed) |name| {
+        try ctx.out.print("  - 移除陈旧链接 {s}\n", .{name});
+    }
+    if (r.linked.len == 0) {
+        try ctx.out.writeAll("（没有可链接的 LSP）\n");
+        return ExitCode.ok;
+    }
+
+    try ctx.out.print("✓ {d} 个入口已就绪 → {s}\n", .{ r.linked.len, r.dir });
+    for (r.linked) |name| {
+        try ctx.out.print("    {s}/{s}\n", .{ r.dir, name });
+    }
+    return ExitCode.ok;
+}
+
+/// install / uninstall / upgrade / lock 之后同步一次软链接。
+/// 失败只提示不中断：链接是便利设施，不该让主命令因此失败。
+fn syncLinks(ctx: Context, home: []const u8, lock: *const lock_mod.Lock) !void {
+    const r = link_mod.refresh(ctx.arena, ctx.io, home, lock) catch |e| {
+        try ctx.err.print("lspm: 警告: 更新 bin/ 软链接失败（{s}）\n", .{@errorName(e)});
+        return;
+    };
+    for (r.skipped) |s| {
+        try ctx.err.print("  ! {s} 未建立链接: {s}\n", .{ s.name, s.reason });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -658,6 +705,7 @@ fn cmdUpgrade(ctx: Context, args: []const [:0]const u8) !u8 {
     if (dry_run and changed > 0) {
         try ctx.out.print("\n共 {d} 个可升级（dry-run，未改动磁盘）\n", .{changed});
     }
+    if (!dry_run and changed > 0) try syncLinks(ctx, home, &lock);
     return ExitCode.ok;
 }
 

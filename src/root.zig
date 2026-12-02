@@ -22,6 +22,7 @@ pub const upgrade = @import("upgrade.zig");
 pub const workspace = @import("workspace.zig");
 pub const completions = @import("completions.zig");
 pub const rebuild = @import("rebuild.zig");
+pub const link = @import("link.zig");
 
 /// 版本号唯一来源，`lspm version` 与后续 `--version` 均取自此处。
 pub const version = cli.version;
