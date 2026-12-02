@@ -430,6 +430,7 @@ lspm resolve gopls --format json
 | 工作区局部配置 | 从 CWD 向上查找 `.lspm.yaml`，优先级高于用户配置；`resolve` 增加 `--cwd` 参数 |
 | 健康检测 | `lspm doctor`：启动进程 → 发 `initialize` → 等响应 → 5s 超时 kill，判定可用性 |
 | 版本升级 | `lspm upgrade [name] [--all]`：查 GitHub latest → 对比 lock → 复用 install 流程 |
+| 版本切换 | `lspm use <name>@<version>`：只改 lock 指向并重建链接，不下载不重装；前提是 `servers/<name>@<ver>/` 已存在 |
 | 垃圾回收 | `lspm gc`：清理非 lock 引用的版本目录与 `cache/` |
 | 镜像源 | `global.mirror` + `asset_template` 变量渲染，支持 GitHub 代理前缀 |
 | 自定义 registry | `~/.lspm/registry/*.yaml` 覆盖内置（同名优先用户） |
@@ -522,8 +523,9 @@ lspm resolve gopls --format json
 | 进阶：`npm-install` | ✅ | `npm install --prefix <tmp>` + 读包 `package.json` 取版本；据此纳入 bashls / pyright / basedpyright / json / yaml / emmet / tailwindcss |
 | 进阶：`link` 稳定入口 | ✅ | `~/.lspm/bin/<name>` → 当前版本二进制的软链接，给编辑器配置用；install/uninstall/upgrade/lock 后自动重建 |
 | 进阶：`bin_links` 多入口 | ✅ | 一个 npm 包暴露多个 server 名（json/css/html 同属 `vscode-langservers-extracted`），只登记一条、其余走别名链接，避免同一包装三份 |
+| 进阶：`use` 版本切换 | ✅ | `lspm use <name>@<version>` 只改 lock 指向 + 重建链接，不下载不重装；复用 `rebuild.adopt()` 的目录还原逻辑 |
 
-测试：`zig build test` 115/115 通过（Debug，含 `std.testing.allocator` 泄漏检查）。
+测试：`zig build test` 123/123 通过（Debug，含 `std.testing.allocator` 泄漏检查）。
 
 端到端实测（2026-12-02，`LSPM_HOME=<项目>/.e2e/home`）：
 
@@ -566,7 +568,15 @@ registry 的 YAML 里**没有版本字段**，版本永远是安装时现查的�
 两种都不存在才报 `VersionNotFound`（提示「带不带 v 前缀都试过了」）。
 
 装到 `servers/<name>@<ver>/`，所以**多版本可以在磁盘上并存**；但 lock 是
-`name → 一条记录` 的映射，`~/.lspm/bin/<name>` 只指向其中一个，切换靠重装对应版本。
+`name → 一条记录` 的映射，`~/.lspm/bin/<name>` 只指向其中一个。
+
+切换用 `lspm use <name>@<version>`：只改 lock 指向 + 重建链接，**不下载、不重装**，
+前提是那个版本目录已经在 `servers/` 下。它复用 `rebuild.zig` 里从目录还原 entry
+的逻辑（`adopt()` → `locateBinary()` + `shaFor()`），所以切换后 `list` / `resolve` /
+`doctor` 看到的都是新版本；sha256 若还能在 `cache/` 里找到安装包就复算，否则记 `-`。
+
+注意这只是「切换」，不是「共存管理」：lock 里一个名字始终只有一条记录，
+被切走的旧版本目录会变成孤儿，`lspm gc` 会把它删掉。想保住旧版本就别跑 gc。
 
 装不到的情况只有一类：**上游根本没发 release**。比如 zls 的 master 开发构建走
 CI artifacts，不是 release，lspm 只认 release，这类装不了。只要上游发了 tag
@@ -575,6 +585,12 @@ CI artifacts，不是 release，lspm 只认 release，这类装不了。只要�
 实测（2026-12-02）：zls 上游 release 列表最新是 `0.17.0`，没有 `0.18.0`，
 `--version 0.18.0` 明确报「指定的版本在上游不存在」；`--version 0.16.1` 下载
 4016540 字节、安装成功，`list` 显示 `0.16.1`。
+
+`use` 实测（同一 home 下装两版）：`servers/` 里同时有 `zls@0.16.1` 和 `zls@0.17.0`，
+lock 只记 `0.17.0`；`lspm use zls@0.16.1` 输出「zls 0.17.0 → 0.16.1」并提示旧目录
+仍占着磁盘，`bin/zls` 与 lock 同步改指 `0.16.1`，`list` 显示 `0.16.1`；切回
+`0.17.0` 正常，重复切同一版提示「已经是 0.17.0」；`use zls@0.99.0` 报「未安装」
+并给出安装命令，`use no-such-lsp@1.0.0` 报「未知 LSP」，两者退出码均为 1。
 
 ### 编辑器集成：为什么需要 `~/.lspm/bin`
 

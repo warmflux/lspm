@@ -35,10 +35,12 @@ pub const Shell = enum {
 
 const commands = [_]struct { name: []const u8, desc: []const u8 }{
     .{ .name = "install", .desc = "安装指定 LSP" },
+    .{ .name = "use", .desc = "切换到已安装的另一个版本" },
     .{ .name = "list", .desc = "列出已安装的 LSP" },
     .{ .name = "resolve", .desc = "解析 LSP 启动信息" },
     .{ .name = "uninstall", .desc = "卸载 LSP" },
     .{ .name = "lock", .desc = "校验并刷新版本锁文件" },
+    .{ .name = "link", .desc = "重建稳定入口软链接" },
     .{ .name = "doctor", .desc = "检查已安装 LSP 能否正常启动" },
     .{ .name = "upgrade", .desc = "升级到上游最新版本" },
     .{ .name = "gc", .desc = "清理孤儿版本与过期缓存" },
@@ -106,7 +108,7 @@ fn writeBash(w: *Io.Writer, cmds: []const u8, servers: []const u8) !void {
         \\            fi
         \\            COMPREPLY=( $(compgen -W "$_lspm_servers --format" -- "$cur") )
         \\            ;;
-        \\        uninstall|doctor)
+        \\        uninstall|doctor|use)
         \\            COMPREPLY=( $(compgen -W "$_lspm_servers" -- "$cur") )
         \\            ;;
         \\        upgrade)
@@ -162,7 +164,7 @@ fn writeZsh(w: *Io.Writer, cmds: []const u8, servers: []const u8) !void {
         \\        resolve)
         \\            _arguments '--format[输出格式]:format:(json text)' '*:lsp:(${_lspm_servers})'
         \\            ;;
-        \\        uninstall|doctor)
+        \\        uninstall|doctor|use)
         \\            _arguments '*:lsp:(${_lspm_servers})'
         \\            ;;
         \\        upgrade)
@@ -189,7 +191,7 @@ fn writeFish(w: *Io.Writer, servers: []const u8) !void {
         \\
         \\function __lspm_no_subcommand
         \\    for i in (commandline -opc)
-        \\        if contains -- $i install list resolve uninstall lock doctor upgrade gc version completions help
+        \\        if contains -- $i install use list resolve uninstall lock doctor upgrade gc version completions help
         \\            return 1
         \\        end
         \\    end
@@ -209,7 +211,7 @@ fn writeFish(w: *Io.Writer, servers: []const u8) !void {
 
     try w.print(
         \\
-        \\complete -c lspm -n '__fish_seen_subcommand_from install uninstall doctor' -a "{s}"
+        \\complete -c lspm -n '__fish_seen_subcommand_from install uninstall doctor use' -a "{s}"
         \\complete -c lspm -n '__fish_seen_subcommand_from resolve upgrade' -a "{s}"
         \\complete -c lspm -n '__fish_seen_subcommand_from install' -l version -d '指定版本' -r
         \\complete -c lspm -n '__fish_seen_subcommand_from install' -l no-cache -d '不使用缓存'

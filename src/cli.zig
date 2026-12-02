@@ -35,6 +35,7 @@ pub const usage_text =
     \\
     \\命令:
     \\  install <name> [--version <v>] [--no-cache]  安装指定 LSP
+    \\  use <name>@<version>                        切换到已安装的另一个版本（不下载）
     \\  list                                        列出已安装的 LSP
     \\  resolve <name> [--format json]              解析 LSP 启动信息
     \\  uninstall <name>                            卸载 LSP
@@ -55,6 +56,7 @@ pub const usage_text =
 
 pub const Command = enum {
     install,
+    use,
     list,
     resolve,
     uninstall,
@@ -78,7 +80,7 @@ pub const Command = enum {
     fn stage(self: Command) []const u8 {
         return switch (self) {
             .version, .help => "阶段一",
-            .install, .list, .uninstall, .lock, .link => "阶段二",
+            .install, .use, .list, .uninstall, .lock, .link => "阶段二",
             .resolve => "阶段四",
             .doctor, .upgrade, .gc, .completions => "进阶版",
         };
@@ -133,6 +135,7 @@ fn dispatch(ctx: Context, cmd: Command, rest: []const [:0]const u8) !u8 {
             return ExitCode.ok;
         },
         .install => return cmdInstall(ctx, rest),
+        .use => return cmdUse(ctx, rest),
         .resolve => return cmdResolve(ctx, rest),
         .list => return cmdList(ctx),
         .uninstall => return cmdUninstall(ctx, rest),
@@ -468,6 +471,64 @@ fn cmdUninstall(ctx: Context, args: []const [:0]const u8) !u8 {
     try syncLinks(ctx, home, &lock);
 
     try ctx.out.print("✓ 已卸载 {s} {s}\n", .{ target, entry.version });
+    return ExitCode.ok;
+}
+
+// ---------------------------------------------------------------------------
+// use（切换已安装版本）
+// ---------------------------------------------------------------------------
+
+/// 只改锁文件里的版本指向并重建链接，不下载、不重装。
+/// 前提是该版本目录已经在 `servers/` 下——没装过的版本请先 `install --version`。
+fn cmdUse(ctx: Context, args: []const [:0]const u8) !u8 {
+    if (args.len == 0) return usageError(ctx, "use 需要 <name>@<version>");
+    if (args.len > 1) return usageError(ctx, "use 只接受一个 <name>@<version> 参数");
+
+    const spec = args[0];
+    const at = std.mem.lastIndexOfScalar(u8, spec, '@') orelse
+        return usageError(ctx, "格式应为 <name>@<version>，例如 zls@0.16.1");
+    const name = spec[0..at];
+    const ver = spec[at + 1 ..];
+    if (name.len == 0 or ver.len == 0)
+        return usageError(ctx, "格式应为 <name>@<version>，例如 zls@0.16.1");
+
+    const home = (try lspmHomeOrReport(ctx)) orelse return ExitCode.failure;
+    const lock_path = try lockPath(ctx, home);
+    var lock = (try loadLockOrReport(ctx, home)) orelse return ExitCode.failure;
+
+    const entry = rebuild_mod.adopt(ctx.arena, ctx.io, home, name, ver) catch |e| switch (e) {
+        error.UnknownServer => {
+            try ctx.err.print("lspm: 未知 LSP '{s}'\n", .{name});
+            return ExitCode.failure;
+        },
+        error.VersionNotInstalled => {
+            try ctx.err.print("lspm: {s} {s} 未安装\n", .{ name, ver });
+            try ctx.err.print("  先安装: lspm install {s} --version {s}\n", .{ name, ver });
+            return ExitCode.failure;
+        },
+        error.BinaryNotFound => {
+            try ctx.err.print("lspm: {s}@{s} 目录里找不到可执行文件\n", .{ name, ver });
+            return ExitCode.failure;
+        },
+        else => return e,
+    };
+
+    const prev = lock.get(name);
+    try lock.put(name, entry);
+    try lock.save(ctx.io, ctx.gpa, lock_path);
+    try syncLinks(ctx, home, &lock);
+
+    if (prev) |p| {
+        if (std.mem.eql(u8, p.version, ver)) {
+            try ctx.out.print("✓ {s} 已经是 {s}\n", .{ name, ver });
+        } else {
+            try ctx.out.print("✓ {s} {s} → {s}\n", .{ name, p.version, ver });
+            try ctx.out.print("  旧版本目录仍在磁盘上，gc 会把它当孤儿清掉\n", .{});
+        }
+    } else {
+        try ctx.out.print("✓ {s} 切换到 {s}（此前未记录）\n", .{ name, ver });
+    }
+    try ctx.out.print("  bin  {s}\n", .{entry.bin});
     return ExitCode.ok;
 }
 
@@ -864,6 +925,51 @@ test "install 缺少名称时返回 2" {
     try h.invoke(&.{ "lspm", "install" });
     try testing.expectEqual(ExitCode.usage, h.code);
     try testing.expect(std.mem.indexOf(u8, h.stderr(), "需要 LSP 名称") != null);
+}
+
+test "use 缺少参数时返回 2" {
+    var h = Harness.init();
+    defer h.deinit();
+
+    try h.invoke(&.{ "lspm", "use" });
+    try testing.expectEqual(ExitCode.usage, h.code);
+    try testing.expect(std.mem.indexOf(u8, h.stderr(), "需要 <name>@<version>") != null);
+}
+
+test "use 缺少 @ 时返回 2" {
+    var h = Harness.init();
+    defer h.deinit();
+
+    try h.invoke(&.{ "lspm", "use", "zls" });
+    try testing.expectEqual(ExitCode.usage, h.code);
+    try testing.expect(std.mem.indexOf(u8, h.stderr(), "格式应为 <name>@<version>") != null);
+}
+
+test "use 版本号为空时返回 2" {
+    var h = Harness.init();
+    defer h.deinit();
+
+    try h.invoke(&.{ "lspm", "use", "zls@" });
+    try testing.expectEqual(ExitCode.usage, h.code);
+    try testing.expect(std.mem.indexOf(u8, h.stderr(), "格式应为 <name>@<version>") != null);
+}
+
+test "use 只接受一个参数" {
+    var h = Harness.init();
+    defer h.deinit();
+
+    try h.invoke(&.{ "lspm", "use", "zls@0.17.0", "0.16.1" });
+    try testing.expectEqual(ExitCode.usage, h.code);
+    try testing.expect(std.mem.indexOf(u8, h.stderr(), "只接受一个") != null);
+}
+
+test "无 HOME 时 use 报错并返回 1" {
+    var h = Harness.init();
+    defer h.deinit();
+
+    try h.invoke(&.{ "lspm", "use", "zls@0.17.0" });
+    try testing.expectEqual(ExitCode.failure, h.code);
+    try testing.expect(std.mem.indexOf(u8, h.stderr(), "无法确定数据目录") != null);
 }
 
 test "upgrade 缺少目标时返回 2" {

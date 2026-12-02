@@ -109,6 +109,39 @@ pub fn scan(
 
 const Sha = struct { value: []const u8, source: []const u8 };
 
+/// 为「磁盘上已存在」的某个版本构造 lock 条目，供 `lspm use` 切换版本。
+///
+/// 不下载、不重装，只认 `servers/<name>@<version>/` 里现有的内容。
+/// 版本目录不存在时报 `VersionNotInstalled`，由调用方提示先安装。
+pub fn adopt(
+    arena: std.mem.Allocator,
+    io: Io,
+    home: []const u8,
+    name: []const u8,
+    version: []const u8,
+) !lock_mod.Entry {
+    const meta = try registry.find(arena, name);
+
+    const servers_dir = try fsutil.join(arena, &.{ home, "servers" });
+    const dir_name = try std.mem.concat(arena, u8, &.{ name, "@", version });
+    const dir_path = try fsutil.join(arena, &.{ servers_dir, dir_name });
+    if (!fsutil.exists(io, dir_path)) return error.VersionNotInstalled;
+
+    const bin_path = locateBinary(arena, io, dir_path, meta) orelse return error.BinaryNotFound;
+
+    const cache_dir = try fsutil.join(arena, &.{ home, "cache" });
+    const sha = try shaFor(arena, io, meta, version, bin_path, cache_dir);
+    const st = statOf(io, bin_path);
+
+    return .{
+        .version = try arena.dupe(u8, version),
+        .sha256 = sha.value,
+        .path = dir_path,
+        .bin = bin_path,
+        .installed_at = if (st) |s| @intCast(@divFloor(s.mtime.nanoseconds, std.time.ns_per_s)) else 0,
+    };
+}
+
 /// 优先按 registry 渲染出的相对路径找；找不到再递归按文件名找
 /// （binary_path 里的 {{version}} 可能与目录名不完全一致）。
 fn locateBinary(
@@ -318,4 +351,69 @@ test "已有记录不被重复恢复" {
     const r = try scan(arena, io, home, &lock);
     try testing.expectEqual(@as(usize, 0), r.recovered.len);
     try testing.expectEqual(@as(usize, 0), r.skipped.len);
+}
+
+test "adopt 为已存在的版本构造条目" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    try tmp.dir.createDirPath(io, "servers/zls@0.17.0");
+    try tmp.dir.writeFile(io, .{ .sub_path = "servers/zls@0.17.0/zls", .data = "x" });
+
+    const e = try adopt(arena, io, home, "zls", "0.17.0");
+    try testing.expectEqualStrings("0.17.0", e.version);
+    try testing.expectEqualStrings(
+        try fsutil.join(arena, &.{ home, "servers", "zls@0.17.0" }),
+        e.path,
+    );
+    try testing.expectEqualStrings(
+        try fsutil.join(arena, &.{ home, "servers", "zls@0.17.0", "zls" }),
+        e.bin,
+    );
+    // 缓存里没有安装包，sha256 退化为 "-"
+    try testing.expectEqualStrings("-", e.sha256);
+}
+
+test "adopt 目录不存在时报 VersionNotInstalled" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    try testing.expectError(
+        error.VersionNotInstalled,
+        adopt(arena, io, home, "zls", "0.99.0"),
+    );
+}
+
+test "adopt 未知 LSP 报 UnknownServer" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    try testing.expectError(
+        error.UnknownServer,
+        adopt(arena, io, home, "no-such-lsp", "1.0.0"),
+    );
 }
