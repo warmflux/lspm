@@ -40,6 +40,7 @@ pub fn check(
     return switch (meta.install_type) {
         .github_release => checkGithub(arena, io, meta, current, proxy),
         .go_install => checkGoModule(arena, io, gpa, meta, current),
+        .npm_install => checkNpm(io, gpa, meta, current, proxy),
         else => .{ .action = .unknown, .current = current },
     };
 }
@@ -88,6 +89,52 @@ fn checkGoModule(
     return verdict(registry.normalizeVersion(raw), current);
 }
 
+/// npm 包的版本问 `npm view <pkg> version`：只读 registry 元数据，
+/// 不下载 tarball，通常几百毫秒。
+fn checkNpm(
+    io: Io,
+    gpa: std.mem.Allocator,
+    meta: registry.ServerMeta,
+    current: []const u8,
+    proxy: ?[]const u8,
+) Check {
+    if (meta.package.len == 0) return .{ .action = .unknown, .current = current };
+
+    var child_env = std.process.Environ.Map.init(gpa);
+    defer child_env.deinit();
+    if (proxy) |p| {
+        child_env.put("npm_config_proxy", p) catch
+            return .{ .action = .unknown, .current = current };
+        child_env.put("npm_config_https_proxy", p) catch
+            return .{ .action = .unknown, .current = current };
+    }
+
+    const res = std.process.run(gpa, io, .{
+        .argv = &.{ "npm", "view", meta.package, "version" },
+        .environ_map = &child_env,
+        .stdout_limit = Io.Limit.limited(4096),
+        .stderr_limit = Io.Limit.limited(4096),
+    }) catch return .{ .action = .unknown, .current = current };
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+
+    if (res.term != .exited or res.term.exited != 0) {
+        return .{ .action = .unknown, .current = current };
+    }
+
+    // 正常情况下是一行版本号；包被废弃或查询到多条时取第一行，去掉引号
+    const first = std.mem.trim(u8, firstLine(res.stdout), " \t\r\n'\"");
+    if (first.len == 0) return .{ .action = .unknown, .current = current };
+
+    return verdict(registry.normalizeVersion(first), current);
+}
+
+fn firstLine(text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const end = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
+    return trimmed[0..end];
+}
+
 fn verdict(latest: []const u8, current: []const u8) Check {
     const action: Action = if (std.mem.eql(u8, latest, current)) .up_to_date else .upgrade;
     return .{ .action = action, .current = current, .latest = latest };
@@ -122,6 +169,19 @@ test "go-install 缺 package 时标记为 unknown（不触网）" {
 
     const c = check(arena, testing.io, testing.allocator, meta, "0.24.0", null);
     try testing.expectEqual(Action.unknown, c.action);
+}
+
+test "npm-install 缺 package 时标记为 unknown（不触网）" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var meta = try registry.find(arena, "pyright");
+    meta.package = "";
+
+    const c = check(arena, testing.io, testing.allocator, meta, "1.1.414", null);
+    try testing.expectEqual(Action.unknown, c.action);
+    try testing.expectEqualStrings("1.1.414", c.current);
 }
 
 test "verdict 只做等值比较" {

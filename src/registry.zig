@@ -9,18 +9,43 @@ const yaml_min = @import("yaml_min.zig");
 const platform = @import("platform.zig");
 const fsutil = @import("fsutil.zig");
 
-/// 安装方式。MVP 只实现 `github_release`。
+/// 安装方式。
 pub const InstallType = enum {
     github_release,
     archive_url,
     go_install,
+    npm_install,
     build_from_source,
 
     pub fn parse(text: []const u8) ?InstallType {
         if (std.mem.eql(u8, text, "github-release")) return .github_release;
         if (std.mem.eql(u8, text, "archive-url")) return .archive_url;
         if (std.mem.eql(u8, text, "go-install")) return .go_install;
+        if (std.mem.eql(u8, text, "npm-install")) return .npm_install;
         if (std.mem.eql(u8, text, "build-from-source")) return .build_from_source;
+        return null;
+    }
+
+    /// 交给外部包管理器安装（不下载 release 资产）。
+    /// 这类安装没有安装包可算哈希，lock 里记录的是二进制哈希。
+    pub fn isPackageManager(self: InstallType) bool {
+        return self == .go_install or self == .npm_install;
+    }
+};
+
+/// doctor 探活方式。
+///
+/// `auto` 依次试 `--version` 和 `version` 子命令，覆盖绝大多数 server。
+/// `none` 用于纯 stdio 服务端：它们没有版本开关，一启动就要建连接
+/// （pyright-langserver 传 `--version` 只会报 "Connection input stream is not set"），
+/// 只能退化成「文件存在且可执行」的静态校验。
+pub const ProbeMode = enum {
+    auto,
+    none,
+
+    pub fn parse(text: []const u8) ?ProbeMode {
+        if (std.mem.eql(u8, text, "auto")) return .auto;
+        if (std.mem.eql(u8, text, "none")) return .none;
         return null;
     }
 };
@@ -32,7 +57,8 @@ pub const ServerMeta = struct {
     install_type: InstallType,
     /// GitHub 仓库 `owner/name`；`archive_url` 方式下为完整 URL。
     repo: []const u8,
-    /// `go-install` / `build-from-source` 的包标识，如 `golang.org/x/tools/gopls`。
+    /// `go-install` / `npm-install` 的包标识：前者是模块路径
+    /// （`golang.org/x/tools/gopls`），后者是 npm 包名（`pyright`）。
     package: []const u8 = "",
     /// 资产文件名模板，支持 `{{version}}` / `{{os}}` / `{{arch}}`。
     asset_template: []const u8,
@@ -43,6 +69,8 @@ pub const ServerMeta = struct {
     checksum_type: []const u8,
     default_args: []const []const u8,
     default_env: []const EnvPair,
+    /// doctor 探活方式，默认走版本探测。
+    probe_mode: ProbeMode = .auto,
 
     pub const ArchPair = struct { from: []const u8, to: []const u8 };
     pub const EnvPair = struct { key: []const u8, value: []const u8 };
@@ -77,6 +105,8 @@ pub const sources = [_]Source{
     .{ .name = "zls", .yaml = @embedFile("registry/zls.yaml") },
     .{ .name = "gopls", .yaml = @embedFile("registry/gopls.yaml") },
     .{ .name = "rust-analyzer", .yaml = @embedFile("registry/rust-analyzer.yaml") },
+    .{ .name = "bash-language-server", .yaml = @embedFile("registry/bash-language-server.yaml") },
+    .{ .name = "pyright", .yaml = @embedFile("registry/pyright.yaml") },
 };
 
 /// 所有内置 LSP 名（编译期生成）。
@@ -107,6 +137,11 @@ pub fn load(arena: std.mem.Allocator, src: []const u8) Error!ServerMeta {
         break :blk InstallType.parse(raw) orelse return error.InvalidInstallType;
     };
 
+    const probe_mode: ProbeMode = blk: {
+        const raw = optionalString(doc, "probe") orelse "auto";
+        break :blk ProbeMode.parse(raw) orelse return error.InvalidField;
+    };
+
     return .{
         .name = name,
         .display_name = optionalString(doc, "display_name") orelse name,
@@ -120,6 +155,7 @@ pub fn load(arena: std.mem.Allocator, src: []const u8) Error!ServerMeta {
         .checksum_type = optionalString(doc, "checksum_type") orelse "sha256",
         .default_args = try optionalStringList(arena, doc, "default_args"),
         .default_env = try parseEnv(arena, doc),
+        .probe_mode = probe_mode,
     };
 }
 
@@ -612,4 +648,57 @@ test "rust-analyzer 用 arch_map 渲染 target triple" {
 
     // 日期型 tag 不做特殊处理，原样进二进制路径
     try testing.expectEqualStrings("rust-analyzer", try binaryRelPath(arena, ra, "2026-11-30", .linux, .amd64));
+}
+
+test "npm-install 条目字段自洽" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const bashls = try find(arena, "bash-language-server");
+    try testing.expectEqual(InstallType.npm_install, bashls.install_type);
+    try testing.expect(bashls.install_type.isPackageManager());
+    try testing.expectEqualStrings("bash-language-server", bashls.package);
+    try testing.expectEqualStrings("bash-language-server", bashls.binary_path);
+    // 没有子命令启动不了
+    try testing.expectEqual(@as(usize, 1), bashls.default_args.len);
+    try testing.expectEqualStrings("start", bashls.default_args[0]);
+
+    const pyright = try find(arena, "pyright");
+    try testing.expectEqual(InstallType.npm_install, pyright.install_type);
+    try testing.expectEqualStrings("pyright", pyright.package);
+    // npm 包里 pyright 是 CLI、pyright-langserver 才是 LSP 服务端
+    try testing.expectEqualStrings("pyright-langserver", pyright.binary_path);
+    try testing.expectEqualStrings("--stdio", pyright.default_args[0]);
+
+    // npm-install 不下载 release 资产，不该有资产模板
+    try testing.expectEqualStrings("", bashls.asset_template);
+    try testing.expectEqualStrings("", pyright.asset_template);
+}
+
+test "install_type 解析与包管理器判定" {
+    try testing.expectEqual(InstallType.npm_install, InstallType.parse("npm-install").?);
+    try testing.expectEqual(InstallType.go_install, InstallType.parse("go-install").?);
+    try testing.expect(InstallType.parse("nonsense") == null);
+
+    try testing.expect(InstallType.npm_install.isPackageManager());
+    try testing.expect(InstallType.go_install.isPackageManager());
+    // release 下载有安装包可算哈希，不算包管理器安装
+    try testing.expect(!InstallType.github_release.isPackageManager());
+    try testing.expect(!InstallType.build_from_source.isPackageManager());
+}
+
+test "probe 默认 auto，pyright 声明为 none" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(ProbeMode.auto, (try find(arena, "zls")).probe_mode);
+    try testing.expectEqual(ProbeMode.auto, (try find(arena, "gopls")).probe_mode);
+    // pyright-langserver 没有版本开关
+    try testing.expectEqual(ProbeMode.none, (try find(arena, "pyright")).probe_mode);
+
+    try testing.expectEqual(ProbeMode.none, ProbeMode.parse("none").?);
+    try testing.expectEqual(ProbeMode.auto, ProbeMode.parse("auto").?);
+    try testing.expect(ProbeMode.parse("bogus") == null);
 }

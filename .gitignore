@@ -1,5 +1,6 @@
 # Zig 构建产物
 .zig-cache/
+.zig-cache-verify/
 zig-out/
 
 # 端到端测试用的临时 LSPM_HOME（可随时删除重建）

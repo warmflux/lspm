@@ -308,9 +308,11 @@ fn cmdInstall(ctx: Context, args: []const [:0]const u8) !u8 {
 
 fn describeInstallError(e: anyerror) []const u8 {
     return switch (e) {
-        error.UnsupportedInstallType => "该 LSP 的安装方式尚未支持（当前支持 github-release 与 go-install）",
+        error.UnsupportedInstallType => "该 LSP 的安装方式尚未支持（当前支持 github-release、go-install 与 npm-install）",
         error.GoToolchainMissing => "未找到 go 工具链，请先安装 Go（https://go.dev/dl/）",
         error.GoInstallFailed => "go install 失败，检查网络或 GOPROXY（可 export GOPROXY=https://goproxy.cn）",
+        error.NpmToolchainMissing => "未找到 node/npm，请先安装 Node.js（https://nodejs.org/）",
+        error.NpmInstallFailed => "npm install 失败，检查网络或 registry（可 npm config set registry https://registry.npmmirror.com）",
         error.UnsupportedOs => "当前系统不在支持列表内",
         error.UnsupportedArch => "当前 CPU 架构不在支持列表内",
         error.BinaryNotFound => "解压后未找到预期二进制，registry 的 binary_path 可能过期",
@@ -522,21 +524,31 @@ fn cmdDoctor(ctx: Context, args: []const [:0]const u8) !u8 {
 
     var unhealthy: usize = 0;
 
+    // 探测方式由 registry 决定；锁里存在但 registry 里已没有的条目走默认探测
+    const cat = try loadCatalog(ctx, home);
+    const probeMode = struct {
+        fn of(c: registry.Catalog, name: []const u8) registry.ProbeMode {
+            const m = c.find(name) catch return .auto;
+            return m.probe_mode;
+        }
+    }.of;
+
     if (args.len > 0) {
         const target = args[0];
         const entry = lock.get(target) orelse {
             try ctx.err.print("lspm: '{s}' 未安装\n", .{target});
             return ExitCode.failure;
         };
-        const r = doctor_mod.check(ctx.arena, ctx.io, ctx.gpa, entry.bin);
+        const r = doctor_mod.check(ctx.arena, ctx.io, ctx.gpa, entry.bin, probeMode(cat, target));
         try printDoctor(ctx, target, entry.version, r);
         if (r.status != .healthy) unhealthy += 1;
     } else {
         var it = lock.servers.iterator();
         while (it.next()) |kv| {
             const e = kv.value_ptr.*;
-            const r = doctor_mod.check(ctx.arena, ctx.io, ctx.gpa, e.bin);
-            try printDoctor(ctx, kv.key_ptr.*, e.version, r);
+            const name = kv.key_ptr.*;
+            const r = doctor_mod.check(ctx.arena, ctx.io, ctx.gpa, e.bin, probeMode(cat, name));
+            try printDoctor(ctx, name, e.version, r);
             if (r.status != .healthy) unhealthy += 1;
         }
     }

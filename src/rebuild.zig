@@ -136,6 +136,16 @@ fn locateBinary(
         }
     }
 
+    // npm 布局固定：node_modules/.bin/<name>（相对软链接）
+    if (meta.install_type == .npm_install) {
+        const npm_bin = fsutil.join(arena, &.{
+            dir_path, "node_modules", ".bin", std.fs.path.basename(meta.binary_path),
+        }) catch null;
+        if (npm_bin) |p| {
+            if (fsutil.exists(io, p)) return p;
+        }
+    }
+
     const want = std.fs.path.basename(meta.binary_path);
     return findFileNamed(arena, io, dir_path, want, 0);
 }
@@ -166,6 +176,11 @@ fn findFileNamed(
             .file => {
                 if (std.mem.eql(u8, entry.name, want)) return child;
             },
+            .sym_link => {
+                // npm 的 node_modules/.bin/<name> 是相对软链接，指向真正的入口文件。
+                // 必须跟进去确认不是悬空的，否则记进锁里的 bin 根本执行不了。
+                if (std.mem.eql(u8, entry.name, want) and fsutil.exists(io, child)) return child;
+            },
             .directory => {
                 if (findFileNamed(arena, io, child, want, depth + 1)) |found| return found;
             },
@@ -176,8 +191,8 @@ fn findFileNamed(
 }
 
 /// 安装包的 SHA256 若还在缓存里就复算，否则退化为 `-`。
-/// github-release 的 lock 记录的是安装包哈希，go-install 记录的是二进制哈希，
-/// 这里按 install 的两条路径分别还原。
+/// github-release 的 lock 记录的是安装包哈希，go/npm 这类包管理器装的记录的是
+/// 二进制哈希，这里按 install 的两条路径分别还原。
 fn shaFor(
     arena: std.mem.Allocator,
     io: Io,
@@ -186,7 +201,7 @@ fn shaFor(
     bin_path: []const u8,
     cache_dir: []const u8,
 ) !Sha {
-    if (meta.install_type == .go_install) {
+    if (meta.install_type.isPackageManager()) {
         const hex = download.fileSha256Hex(io, bin_path) catch return .{ .value = "-", .source = "-" };
         return .{ .value = try arena.dupe(u8, &hex), .source = "bin" };
     }

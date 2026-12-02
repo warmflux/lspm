@@ -1,0 +1,12 @@
+# 纯 npm 包，没有独立二进制：`npm install bash-language-server` 后
+# 由 node_modules/.bin/bash-language-server 这个软链接启动，需要 node 在 PATH 里。
+name: bash-language-server
+display_name: Bash Language Server
+os_support: [linux]
+install_type: npm-install
+repo: bash-lsp/bash-language-server
+package: bash-language-server
+asset_template: ""
+binary_path: "bash-language-server"
+checksum_type: none
+default_args: [start]

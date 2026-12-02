@@ -520,7 +520,7 @@ lspm resolve gopls --format json
 | 进阶：`.gz` 单文件 | ✅ | 支持非 tar 的 gzip 资产（解压后即二进制），据此新增 rust-analyzer |
 | 进阶：`lock --rebuild` | ✅ | 扫描 `servers/` 从磁盘重建丢失的记录，缓存还在则复算 sha256 |
 
-测试：`zig build test` 103/103 通过（Debug，含 `std.testing.allocator` 泄漏检查）。
+测试：`zig build test` 110/110 通过（Debug，含 `std.testing.allocator` 泄漏检查）。
 
 端到端实测（2026-12-02，`LSPM_HOME=<项目>/.e2e/home`）：
 
@@ -543,6 +543,8 @@ digest 校验实测：三个 GitHub LSP 的 lock 哈希与 API `assets[].digest`
 Shell 补全实测：`completions bash` 通过 `bash -n` 语法检查；模拟 Tab 后一级命令、`install z` → `zls`、`install --` → 两个选项、`resolve --format` → `json text`、`completions` → `bash zsh fish` 均正确。zsh/fish 本机未安装，仅做输出内容检查，未做语法校验。
 锁文件健壮性实测：把 `lock.json` 改成非法 JSON / `[]` / `{"servers":42}` / 单条记录非对象 → 均报 `LockCorrupt` 并打印「锁文件已损坏…建议先备份」，**不再静默返回空锁**（原实现会在此后的 `save()` 里把所有记录抹掉）。
 配置容错实测：`config.yaml` 用 tab 缩进 → 打印「警告: 配置文件解析失败（TabIndentNotAllowed），本次按空配置处理」，命令仍正常执行。
+npm-install 实测：`bash-language-server` → `5.8.1`、`pyright` → `1.1.414`，产物落在 `servers/<name>@<ver>/node_modules/.bin/<name>`；`list` 显示 VALID=yes；`doctor` 两者均 OK（pyright 走 `probe: none` 静态校验，因为它传 `--version` 只会得到 "Connection input stream is not set" 并退出 1）；删掉 `lock.json` 后 `lock --rebuild` 能凭目录结构恢复两条记录，且 sha256 与原锁**逐字节一致**；`upgrade --dry-run` 走 `npm view` 正确报「已是最新」。
+Neovim 端到端实测：`clangd` / `gopls` / `lua_ls` / `rust_analyzer` / `bashls` / `pyright` 六个 server 的 `cmd` 全部指向 `~/.lspm/...`，`initialized=true`，`textDocument/documentSymbol` 分别返回 3/3/3/3/2/2 个符号（clangd/gopls/lua_ls/rust_analyzer 的 `server_info` 分别自报 23.1.0 / v0.24.0 / sumneko.lua 3.19.2 / 0.3.3138-standalone）。
 
 `resolve` 实测：`lspm resolve zls` 输出可被 `python3 -c json.load` 解析，用户配置的 args/env/settings 全部生效；未安装的 `clangd` 输出 `install_valid:false` 且退出码 1。
 
@@ -554,7 +556,7 @@ Shell 补全实测：`completions bash` 通过 `bash -n` 语法检查；模拟 T
 
 1. **registry 目录移入 `src/`**：Zig 的 `@embedFile` 只能引用模块根目录内的文件，`src/registry/*.yaml` 才能编译期内嵌。
 2. **gopls 改走 `go install`**：`golang/tools` 的 GitHub release **不挂二进制资产**（assets=0，实测），已改为 `install_type: go-install` + `package: golang.org/x/tools/gopls`，安装到临时 `GOBIN` 后原子落位，版本从 `<bin> version` 输出末段解析。
-3. **pyright 未纳入 registry**：官方以 npm 包分发，无独立二进制资产；需 Node 运行时，与「单二进制零依赖」目标冲突，暂缓。
+3. ~~pyright 未纳入 registry~~ → **已纳入**：新增 `install_type: npm-install`，走 `npm install --prefix <tmp> <pkg>@<ver>`，产物在 `node_modules/.bin/<name>`，版本直接读包自己的 `package.json`。pyright 与 bash-language-server 都已登记。代价是需要 node/npm 运行时，与「单二进制零依赖」的目标有冲突，所以它是可选项而非默认路径。
 4. **新增 zls / lua-language-server 作为主力验证目标**：二者有稳定的 `.tar.xz` / `.tar.gz` 资产，是当前最合适的回归用例；clangd 覆盖 `.zip` 分支。
 5. ~~zip 解压暂未实现~~ → **已支持**：`std.zip` 的 `getFilename` 已内置绝对路径与 `..` 校验，直接调用 `std.zip.extract` 即可；clangd 现已可装（registry 的 `binary_path` 需注意上游用下划线 `clangd_{{version}}/bin/clangd`）。
 6. ~~SHA256 只记录不比对~~ → **已改为强校验**：一次 `/releases/{latest|tags/<tag>}` 调用同时取 tag 与 `assets[].digest`，下载后必须与 `sha256:<hex>` 匹配，不匹配则重试、最终失败；缓存命中时同样校验，脏缓存会被丢弃重下。老仓库若无 digest 字段则降级为「仅记录本地哈希」并打印提示。
@@ -573,15 +575,17 @@ Shell 补全实测：`completions bash` 通过 `bash -n` 语法检查；模拟 T
 |---|---|
 | 非 Linux 平台 | `platform.Os` 只有 `.linux`；macOS / Windows 未支持 |
 | arm64 实测 | 代码路径完整（`arch_map`），但只在 x86_64 上跑过 |
-| `build-from-source` | cargo / npm 类 LSP（当前 registry 未登记） |
+| `build-from-source` | 真正需要编译的 LSP（`cargo install` 类）；npm 已由 `npm-install` 覆盖 |
 | `doctor` 并行探测 | 现在是串行 5 秒超时，LSP 多时偏慢 |
 | zsh / fish 补全校验 | 本机未装这两个 shell，生成脚本只做了内容检查 |
 
 > 已完成：HTTP 代理（`global.proxy` 注入 `std.http.Client`，含环境变量回退）、
 > `go-install` 安装路径与 `upgrade` 的模块版本查询、
-> `doctor` 双探活（`--version` / `version` 子命令）、
+> `npm-install` 安装路径（`npm install --prefix` + 读 `package.json` 取版本，
+> `upgrade` 走 `npm view <pkg> version`，registry 可用 `probe: none` 声明无版本开关）、
+> `doctor` 双探活（`--version` / `version` 子命令）+ 静态校验兜底、
 > 锁文件损坏检测（`LockCorrupt` 不再静默清空）、配置解析失败警告、
 > 工作区局部配置（`.lspm.yaml` 向上查找 + 三层合并）、
 > Shell 补全（bash / zsh / fish）、断点续传（`Range` + `.part`）、
-> 自定义 registry 覆盖、`.gz` 单文件资产、`lock --rebuild`、
+> 自定义 registry 覆盖、`.gz` 单文件资产、`lock --rebuild`（含 npm 软链接二进制）、
 > 版本号 `v` 前缀自动重试与准确的错误提示。

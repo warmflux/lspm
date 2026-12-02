@@ -1,0 +1,18 @@
+# pyright 是 JS 实现的，npm 包名就叫 pyright；入口有两个：
+#   pyright            → 命令行检查器
+#   pyright-langserver → LSP 服务端（编辑器要的是这个）
+# 注意 --stdio 必填，否则它会报 "Connection input stream is not set"。
+name: pyright
+display_name: Pyright
+os_support: [linux]
+install_type: npm-install
+repo: microsoft/pyright
+package: pyright
+asset_template: ""
+binary_path: "pyright-langserver"
+checksum_type: none
+default_args: [--stdio]
+# pyright-langserver 没有任何版本开关，一启动就要建连接：
+# 传 --version 只会得到 "Connection input stream is not set" 并退出 1。
+# 所以 doctor 只能做静态校验，不能靠版本探测。
+probe: none

@@ -17,6 +17,8 @@ pub const Error = error{
     AssetNotFound,
     GoToolchainMissing,
     GoInstallFailed,
+    NpmToolchainMissing,
+    NpmInstallFailed,
     VersionUnknown,
     /// 指定版本在上游查不到（含 `v` 前缀两种写法都试过）。
     VersionNotFound,
@@ -75,6 +77,7 @@ pub fn install(
     switch (meta.install_type) {
         .github_release => {},
         .go_install => return installViaGo(io, arena, gpa, meta, opts, home, out),
+        .npm_install => return installViaNpm(io, arena, gpa, meta, opts, home, out),
         else => return error.UnsupportedInstallType,
     }
 
@@ -240,32 +243,160 @@ fn installViaGo(
     const bin_name = std.fs.path.basename(meta.binary_path);
     const bin_tmp = try fsutil.join(arena, &.{ tmp_dir, bin_name });
     if (!fsutil.exists(io, bin_tmp)) return error.BinaryNotFound;
-
-    {
-        var f = try Io.Dir.openFileAbsolute(io, bin_tmp, .{});
-        defer f.close(io);
-        try f.setPermissions(io, .fromMode(0o755));
-    }
+    try makeExecutable(io, bin_tmp);
 
     // 5. 版本：跑一次 `<bin> version`
     const ver = detectBinaryVersion(arena, io, gpa, bin_tmp) catch try arena.dupe(u8, "unknown");
 
-    const final_name = try std.mem.concat(arena, u8, &.{ meta.name, "@", ver });
+    return placePackage(io, arena, servers_dir, meta.name, tmp_dir, bin_name, ver, out);
+}
+
+/// 通过 `npm install --prefix <tmp> <pkg>@<ver>` 安装。
+///
+/// 与 go 一样是「装进临时目录再原子落位」，但产物布局是 npm 的：
+/// 二进制在 `node_modules/.bin/<name>`（相对软链接），所以 bin_rel 比 go 深两层。
+fn installViaNpm(
+    io: Io,
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    meta: registry.ServerMeta,
+    opts: Options,
+    home: []const u8,
+    out: *Io.Writer,
+) !lock_mod.Entry {
+    if (meta.package.len == 0) return error.UnsupportedInstallType;
+
+    // 1. 工具链探测：node/npm 是运行期依赖，缺了装上也跑不起来
+    const probe = std.process.run(gpa, io, .{
+        .argv = &.{ "npm", "--version" },
+        .stdout_limit = Io.Limit.limited(1024),
+        .stderr_limit = Io.Limit.limited(1024),
+    }) catch |e| switch (e) {
+        error.FileNotFound => return error.NpmToolchainMissing,
+        else => return e,
+    };
+    defer gpa.free(probe.stdout);
+    defer gpa.free(probe.stderr);
+    if (probe.term != .exited or probe.term.exited != 0) return error.NpmToolchainMissing;
+
+    const spec = if (opts.version) |v|
+        try std.mem.concat(arena, u8, &.{ meta.package, "@", v })
+    else
+        try std.mem.concat(arena, u8, &.{ meta.package, "@latest" });
+    try out.print("→ {s} ({s})\n", .{ meta.name, spec });
+
+    // 2. 临时目录
+    const servers_dir = try fsutil.join(arena, &.{ home, "servers" });
+    try Io.Dir.cwd().createDirPath(io, servers_dir);
+
+    const suffix = try std.fmt.allocPrint(arena, "{d}", .{Io.Timestamp.now(io, .real).nanoseconds});
+    const tmp_name = try std.mem.concat(arena, u8, &.{ ".tmp-", meta.name, "-", suffix });
+    const tmp_dir = try fsutil.join(arena, &.{ servers_dir, tmp_name });
+
+    fsutil.removeTree(io, tmp_dir) catch {};
+    errdefer fsutil.removeTree(io, tmp_dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, tmp_dir);
+
+    var child_env = std.process.Environ.Map.init(gpa);
+    defer child_env.deinit();
+    if (opts.env) |parent| try child_env.putAll(parent);
+    // 走代理时显式告诉 npm，否则它只认自己的 npmrc，lspm 的 proxy 配置就失效了
+    if (opts.proxy) |p| {
+        try child_env.put("npm_config_proxy", p);
+        try child_env.put("npm_config_https_proxy", p);
+    }
+
+    // 3. npm install。--no-save/--no-package-lock 避免它在临时目录里生成
+    //    package.json / lock，只留下干净的 node_modules。
+    const res = std.process.run(gpa, io, .{
+        .argv = &.{
+            "npm",              "install",           "--prefix",  tmp_dir,
+            "--no-save",        "--no-package-lock", "--no-fund", "--no-audit",
+            "--loglevel=error", spec,
+        },
+        .environ_map = &child_env,
+        .stdout_limit = Io.Limit.limited(64 * 1024),
+        .stderr_limit = Io.Limit.limited(64 * 1024),
+    }) catch |e| return e;
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+
+    if (res.term != .exited or res.term.exited != 0) {
+        try out.print("  npm install: {s}\n", .{firstLine(res.stderr)});
+        return error.NpmInstallFailed;
+    }
+
+    // 4. 定位 .bin 里的入口
+    const bin_name = std.fs.path.basename(meta.binary_path);
+    const bin_rel = try fsutil.join(arena, &.{ "node_modules", ".bin", bin_name });
+    const bin_tmp = try fsutil.join(arena, &.{ tmp_dir, bin_rel });
+    if (!fsutil.exists(io, bin_tmp)) return error.BinaryNotFound;
+    try makeExecutable(io, bin_tmp);
+
+    // 5. 版本：读包自己的 package.json，比再跑一次 `npm view` 准（离线也不出错）
+    const ver = readNpmVersion(arena, io, tmp_dir, meta.package) catch
+        try arena.dupe(u8, "unknown");
+
+    return placePackage(io, arena, servers_dir, meta.name, tmp_dir, bin_rel, ver, out);
+}
+
+/// 读 `node_modules/<package>/package.json` 的 `version` 字段。
+fn readNpmVersion(
+    arena: std.mem.Allocator,
+    io: Io,
+    tmp_dir: []const u8,
+    package: []const u8,
+) ![]const u8 {
+    const pj = try fsutil.join(arena, &.{ tmp_dir, "node_modules", package, "package.json" });
+    const text = try fsutil.readFileAlloc(arena, io, pj);
+
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
+    const root = switch (parsed) {
+        .object => |o| o,
+        else => return error.VersionUnknown,
+    };
+    const raw = switch (root.get("version") orelse return error.VersionUnknown) {
+        .string => |s| s,
+        else => return error.VersionUnknown,
+    };
+    if (raw.len == 0) return error.VersionUnknown;
+    return arena.dupe(u8, registry.normalizeVersion(raw));
+}
+
+/// 把临时目录原子落位成 `servers/<name>@<version>`，并算出锁条目。
+/// `bin_rel` 是二进制相对临时目录的路径，落位后把前缀换成最终目录即可。
+fn placePackage(
+    io: Io,
+    arena: std.mem.Allocator,
+    servers_dir: []const u8,
+    name: []const u8,
+    tmp_dir: []const u8,
+    bin_rel: []const u8,
+    version: []const u8,
+    out: *Io.Writer,
+) !lock_mod.Entry {
+    const final_name = try std.mem.concat(arena, u8, &.{ name, "@", version });
     const final_dir = try fsutil.join(arena, &.{ servers_dir, final_name });
     if (fsutil.exists(io, final_dir)) try fsutil.removeTree(io, final_dir);
     try Io.Dir.renameAbsolute(tmp_dir, final_dir, io);
 
-    const bin_abs = try fsutil.join(arena, &.{ final_dir, bin_name });
+    const bin_abs = try fsutil.join(arena, &.{ final_dir, bin_rel });
     try out.print("  installed → {s}\n", .{bin_abs});
 
     const sha = try download.fileSha256Hex(io, bin_abs);
     return .{
-        .version = ver,
+        .version = try arena.dupe(u8, version),
         .sha256 = try arena.dupe(u8, &sha),
         .path = final_dir,
         .bin = bin_abs,
         .installed_at = @intCast(@divTrunc(Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s)),
     };
+}
+
+fn makeExecutable(io: Io, path: []const u8) !void {
+    var f = try Io.Dir.openFileAbsolute(io, path, .{});
+    defer f.close(io);
+    try f.setPermissions(io, .fromMode(0o755));
 }
 
 /// 取 `<bin> version` 输出里最后一个 token 作为版本（`gopls v0.16.2` → `0.16.2`）。
@@ -365,6 +496,23 @@ test "go-install 缺少 package 时被拒绝（不触网）" {
 
     var meta = try registry.find(arena, "zls");
     meta.install_type = .go_install;
+    meta.package = "";
+    try testing.expectError(
+        error.UnsupportedInstallType,
+        install(testing.io, arena, testing.allocator, meta, .{}, "/tmp/lspm-test", &out_buf.writer),
+    );
+}
+
+test "npm-install 缺少 package 时被拒绝（不触网）" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var out_buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out_buf.deinit();
+
+    var meta = try registry.find(arena, "pyright");
+    meta.install_type = .npm_install;
     meta.package = "";
     try testing.expectError(
         error.UnsupportedInstallType,
