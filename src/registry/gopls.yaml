@@ -1,0 +1,14 @@
+# gopls 由 Go 工具链分发：golang/tools 的 release 不挂二进制资产（assets=0，2026-12 实测）。
+# 故标记 go-install，MVP 阶段仅登记，实际安装留到进阶版（需外部 go 工具链）。
+name: gopls
+display_name: Go Language Server
+os_support: [linux]
+install_type: go-install
+repo: golang/tools
+package: golang.org/x/tools/gopls
+asset_template: ""
+binary_path: "gopls"
+checksum_type: none
+default_args: []
+default_env:
+  GO111MODULE: "on"

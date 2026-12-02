@@ -1,0 +1,313 @@
+//! 安装编排：解析版本 → 下载 → 校验 → 解压 → 落位 → 写锁。
+
+const std = @import("std");
+const Io = std.Io;
+
+const registry = @import("registry.zig");
+const platform = @import("platform.zig");
+const fsutil = @import("fsutil.zig");
+const download = @import("download.zig");
+const lock_mod = @import("lock.zig");
+
+pub const Error = error{
+    UnsupportedInstallType,
+    UnsupportedOs,
+    UnsupportedArch,
+    BinaryNotFound,
+    AssetNotFound,
+    GoToolchainMissing,
+    GoInstallFailed,
+    VersionUnknown,
+} || registry.Error || fsutil.Error || download.Error;
+
+pub const Options = struct {
+    /// 指定版本（tag）；为空则查询最新 release。
+    version: ?[]const u8 = null,
+    /// 是否复用 cache 中已下载的安装包。
+    reuse_cache: bool = true,
+    /// 下载镜像前缀；非空时拼在原 URL 前（ghproxy 风格）。
+    mirror: ?[]const u8 = null,
+    /// 代理地址；非空时所有请求走代理。
+    proxy: ?[]const u8 = null,
+    /// 父进程环境变量，`go install` 需要继承后再注入 GOBIN。
+    env: ?*const std.process.Environ.Map = null,
+};
+
+/// 安装一个 LSP，返回写入锁文件的条目。
+pub fn install(
+    io: Io,
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    meta: registry.ServerMeta,
+    opts: Options,
+    home: []const u8,
+    out: *Io.Writer,
+) !lock_mod.Entry {
+    const os = try platform.currentOs();
+    if (!meta.supportsOs(os)) return error.UnsupportedOs;
+    const arch = try platform.currentArch();
+
+    switch (meta.install_type) {
+        .github_release => {},
+        .go_install => return installViaGo(io, arena, gpa, meta, opts, home, out),
+        else => return error.UnsupportedInstallType,
+    }
+
+    // 1. 版本 + 资产清单（一次 API 调用同时拿到 tag 与各资产的 sha256）
+    const rel = try download.releaseInfo(io, arena, meta.repo, opts.version, opts.proxy);
+    const tag = rel.tag;
+    const version = registry.normalizeVersion(tag);
+    try out.print("→ {s} {s}\n", .{ meta.name, tag });
+
+    // 2. 下载地址与资产名
+    const asset_name = try registry.assetName(arena, meta, tag, os, arch);
+    const asset = rel.find(asset_name) orelse return error.AssetNotFound;
+    const expected: ?[]const u8 = if (asset.digest) |d| download.digestHex(d) else null;
+    if (expected == null) try out.print("  note 上游未提供 sha256 digest，仅记录本地哈希\n", .{});
+
+    const url = try download.releaseAssetUrl(arena, meta.repo, tag, asset_name);
+    const dl_url: []const u8 = if (opts.mirror) |m| try std.mem.concat(arena, u8, &.{ m, url }) else url;
+    try out.print("  url  {s}\n", .{dl_url});
+
+    const cache_dir = try fsutil.join(arena, &.{ home, "cache" });
+    const cache_path = try fsutil.join(arena, &.{ cache_dir, asset_name });
+
+    // 3. 下载（复用缓存时先确认文件存在且非空）
+    var need_download = true;
+    if (opts.reuse_cache and fsutil.exists(io, cache_path)) {
+        const size = fileSize(io, cache_path) catch 0;
+        if (size > 0) {
+            // 有上游摘要时，缓存也要校验，避免脏缓存被复用
+            var cache_ok = true;
+            if (expected) |want| {
+                const got = download.fileSha256Hex(io, cache_path) catch null;
+                cache_ok = got != null and std.mem.eql(u8, &got.?, want);
+                if (!cache_ok) try out.print("  cache 校验失败，重新下载\n", .{});
+            }
+            if (cache_ok) {
+                need_download = false;
+                try out.print("  cache hit ({d} bytes)\n", .{size});
+            }
+        }
+    }
+    if (need_download) {
+        try download.fetchToFile(io, gpa, dl_url, cache_path, expected, 3, opts.proxy, out);
+        try out.print("  downloaded {d} bytes\n", .{try fileSize(io, cache_path)});
+    }
+
+    // 4. 解压到临时目录
+    const servers_dir = try fsutil.join(arena, &.{ home, "servers" });
+    try Io.Dir.cwd().createDirPath(io, servers_dir);
+
+    const now_ns: i96 = Io.Timestamp.now(io, .real).nanoseconds;
+    const suffix = try std.fmt.allocPrint(arena, "{d}", .{now_ns});
+    const tmp_name = try std.mem.concat(arena, u8, &.{ ".tmp-", meta.name, "-", suffix });
+    const tmp_dir = try fsutil.join(arena, &.{ servers_dir, tmp_name });
+
+    fsutil.removeTree(io, tmp_dir) catch {};
+    errdefer fsutil.removeTree(io, tmp_dir) catch {};
+
+    try out.print("  extract → {s}\n", .{tmp_dir});
+    try fsutil.extract(io, cache_path, tmp_dir);
+
+    // 5. 定位并授权二进制
+    const bin_rel = try registry.binaryRelPath(arena, meta, tag, os, arch);
+    const bin_tmp = try fsutil.join(arena, &.{ tmp_dir, bin_rel });
+    if (!fsutil.exists(io, bin_tmp)) return error.BinaryNotFound;
+
+    {
+        var bin_file = try Io.Dir.openFileAbsolute(io, bin_tmp, .{});
+        defer bin_file.close(io);
+        try bin_file.setPermissions(io, .fromMode(0o755));
+    }
+
+    // 6. 原子落位
+    const final_name = try std.mem.concat(arena, u8, &.{ meta.name, "@", version });
+    const final_dir = try fsutil.join(arena, &.{ servers_dir, final_name });
+    if (fsutil.exists(io, final_dir)) try fsutil.removeTree(io, final_dir);
+    try Io.Dir.renameAbsolute(tmp_dir, final_dir, io);
+
+    const bin_abs = try fsutil.join(arena, &.{ final_dir, bin_rel });
+    try out.print("  installed → {s}\n", .{bin_abs});
+
+    // 7. 记录哈希
+    const sha = try download.fileSha256Hex(io, cache_path);
+
+    return .{
+        .version = try arena.dupe(u8, version),
+        .sha256 = try arena.dupe(u8, &sha),
+        .path = final_dir,
+        .bin = bin_abs,
+        .installed_at = @intCast(@divTrunc(now_ns, std.time.ns_per_s)),
+    };
+}
+
+/// 通过 `go install <package>@<version>` 安装，产物落在临时目录后原子落位。
+fn installViaGo(
+    io: Io,
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    meta: registry.ServerMeta,
+    opts: Options,
+    home: []const u8,
+    out: *Io.Writer,
+) !lock_mod.Entry {
+    if (meta.package.len == 0) return error.UnsupportedInstallType;
+
+    // 1. 工具链探测：没有 go 就别走下去了
+    const probe = std.process.run(gpa, io, .{
+        .argv = &.{ "go", "version" },
+        .stdout_limit = Io.Limit.limited(1024),
+        .stderr_limit = Io.Limit.limited(1024),
+    }) catch |e| switch (e) {
+        error.FileNotFound => return error.GoToolchainMissing,
+        else => return e,
+    };
+    defer gpa.free(probe.stdout);
+    defer gpa.free(probe.stderr);
+    if (probe.term != .exited or probe.term.exited != 0) return error.GoToolchainMissing;
+
+    const spec = if (opts.version) |v|
+        try std.mem.concat(arena, u8, &.{ meta.package, "@", v })
+    else
+        try std.mem.concat(arena, u8, &.{ meta.package, "@latest" });
+    try out.print("→ {s} ({s})\n", .{ meta.name, spec });
+
+    // 2. 临时目录 + GOBIN
+    const servers_dir = try fsutil.join(arena, &.{ home, "servers" });
+    try Io.Dir.cwd().createDirPath(io, servers_dir);
+
+    const suffix = try std.fmt.allocPrint(arena, "{d}", .{Io.Timestamp.now(io, .real).nanoseconds});
+    const tmp_name = try std.mem.concat(arena, u8, &.{ ".tmp-", meta.name, "-", suffix });
+    const tmp_dir = try fsutil.join(arena, &.{ servers_dir, tmp_name });
+
+    fsutil.removeTree(io, tmp_dir) catch {};
+    errdefer fsutil.removeTree(io, tmp_dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, tmp_dir);
+
+    var child_env = std.process.Environ.Map.init(gpa);
+    defer child_env.deinit();
+    if (opts.env) |parent| try child_env.putAll(parent);
+    try child_env.put("GOBIN", tmp_dir);
+
+    // 3. go install
+    const res = std.process.run(gpa, io, .{
+        .argv = &.{ "go", "install", spec },
+        .environ_map = &child_env,
+        .stdout_limit = Io.Limit.limited(16 * 1024),
+        .stderr_limit = Io.Limit.limited(16 * 1024),
+    }) catch |e| return e;
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+
+    if (res.term != .exited or res.term.exited != 0) {
+        try out.print("  go install: {s}\n", .{firstLine(res.stderr)});
+        return error.GoInstallFailed;
+    }
+
+    // 4. 定位产物
+    const bin_name = std.fs.path.basename(meta.binary_path);
+    const bin_tmp = try fsutil.join(arena, &.{ tmp_dir, bin_name });
+    if (!fsutil.exists(io, bin_tmp)) return error.BinaryNotFound;
+
+    {
+        var f = try Io.Dir.openFileAbsolute(io, bin_tmp, .{});
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+
+    // 5. 版本：跑一次 `<bin> version`
+    const ver = detectBinaryVersion(arena, io, gpa, bin_tmp) catch try arena.dupe(u8, "unknown");
+
+    const final_name = try std.mem.concat(arena, u8, &.{ meta.name, "@", ver });
+    const final_dir = try fsutil.join(arena, &.{ servers_dir, final_name });
+    if (fsutil.exists(io, final_dir)) try fsutil.removeTree(io, final_dir);
+    try Io.Dir.renameAbsolute(tmp_dir, final_dir, io);
+
+    const bin_abs = try fsutil.join(arena, &.{ final_dir, bin_name });
+    try out.print("  installed → {s}\n", .{bin_abs});
+
+    const sha = try download.fileSha256Hex(io, bin_abs);
+    return .{
+        .version = ver,
+        .sha256 = try arena.dupe(u8, &sha),
+        .path = final_dir,
+        .bin = bin_abs,
+        .installed_at = @intCast(@divTrunc(Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_s)),
+    };
+}
+
+/// 取 `<bin> version` 输出里最后一个 token 作为版本（`gopls v0.16.2` → `0.16.2`）。
+fn detectBinaryVersion(
+    arena: std.mem.Allocator,
+    io: Io,
+    gpa: std.mem.Allocator,
+    bin_path: []const u8,
+) ![]const u8 {
+    const res = try std.process.run(gpa, io, .{
+        .argv = &.{ bin_path, "version" },
+        .stdout_limit = Io.Limit.limited(4096),
+        .stderr_limit = Io.Limit.limited(4096),
+    });
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    if (res.term != .exited or res.term.exited != 0) return error.VersionUnknown;
+
+    var it = std.mem.tokenizeAny(u8, firstLine(res.stdout), " \t");
+    var last: []const u8 = "";
+    while (it.next()) |tok| last = tok;
+    if (last.len == 0) return error.VersionUnknown;
+    return arena.dupe(u8, registry.normalizeVersion(last));
+}
+
+fn firstLine(text: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const end = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
+    return std.mem.trim(u8, trimmed[0..end], " \t\r");
+}
+
+fn fileSize(io: Io, path: []const u8) !u64 {
+    var file = try Io.Dir.openFileAbsolute(io, path, .{});
+    defer file.close(io);
+    const st = try file.stat(io);
+    return st.size;
+}
+
+// ---------------------------------------------------------------------------
+// 测试（不触网：仅验证拒绝路径）
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "build-from-source 类型被拒绝（不触网）" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var out_buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out_buf.deinit();
+
+    var meta = try registry.find(arena, "zls");
+    meta.install_type = .build_from_source;
+    try testing.expectError(
+        error.UnsupportedInstallType,
+        install(testing.io, arena, testing.allocator, meta, .{}, "/tmp/lspm-test", &out_buf.writer),
+    );
+}
+
+test "go-install 缺少 package 时被拒绝（不触网）" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var out_buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out_buf.deinit();
+
+    var meta = try registry.find(arena, "zls");
+    meta.install_type = .go_install;
+    meta.package = "";
+    try testing.expectError(
+        error.UnsupportedInstallType,
+        install(testing.io, arena, testing.allocator, meta, .{}, "/tmp/lspm-test", &out_buf.writer),
+    );
+}

@@ -1,0 +1,13 @@
+name: zls
+display_name: Zig Language Server
+os_support: [linux]
+install_type: github-release
+repo: zigtools/zls
+asset_template: "zls-{{arch}}-{{os}}.tar.xz"
+arch_map:
+  amd64: x86_64
+  arm64: aarch64
+binary_path: "zls"
+checksum_type: sha256
+default_args: []
+default_env: {}

@@ -1,0 +1,14 @@
+# 轻量、纯二进制、tar.gz —— MVP 端到端验证首选。
+name: lua-language-server
+display_name: Lua Language Server
+os_support: [linux]
+install_type: github-release
+repo: LuaLS/lua-language-server
+asset_template: "lua-language-server-{{version}}-{{os}}-{{arch}}.tar.gz"
+arch_map:
+  amd64: x64
+  arm64: arm64
+binary_path: "bin/lua-language-server"
+checksum_type: sha256
+default_args: []
+default_env: {}

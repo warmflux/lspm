@@ -1,0 +1,10 @@
+name: clangd
+display_name: clangd (C/C++ Language Server)
+os_support: [linux]
+install_type: github-release
+repo: clangd/clangd
+asset_template: "clangd-{{os}}-{{version}}.zip"
+binary_path: "clangd_{{version}}/bin/clangd"
+checksum_type: sha256
+default_args: ["--background-index"]
+default_env: {}
