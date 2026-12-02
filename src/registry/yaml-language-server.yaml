@@ -1,0 +1,12 @@
+# Zed 里 YAML 的 server 名与 npm 包名、文件名三者一致，直接一一对应。
+name: yaml-language-server
+display_name: YAML Language Server
+os_support: [linux]
+install_type: npm-install
+repo: redhat-developer/yaml-language-server
+package: yaml-language-server
+asset_template: ""
+binary_path: "yaml-language-server"
+checksum_type: none
+default_args: [--stdio]
+probe: none

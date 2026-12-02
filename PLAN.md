@@ -519,10 +519,11 @@ lspm resolve gopls --format json
 | 进阶：自定义 registry | ✅ | `~/.lspm/registry/*.yaml` 按 name 覆盖内置；坏文件只告警不阻断 |
 | 进阶：`.gz` 单文件 | ✅ | 支持非 tar 的 gzip 资产（解压后即二进制），据此新增 rust-analyzer |
 | 进阶：`lock --rebuild` | ✅ | 扫描 `servers/` 从磁盘重建丢失的记录，缓存还在则复算 sha256 |
-| 进阶：`npm-install` | ✅ | `npm install --prefix <tmp>` + 读包 `package.json` 取版本；据此纳入 bashls / pyright / basedpyright |
+| 进阶：`npm-install` | ✅ | `npm install --prefix <tmp>` + 读包 `package.json` 取版本；据此纳入 bashls / pyright / basedpyright / json / yaml / emmet / tailwindcss |
 | 进阶：`link` 稳定入口 | ✅ | `~/.lspm/bin/<name>` → 当前版本二进制的软链接，给编辑器配置用；install/uninstall/upgrade/lock 后自动重建 |
+| 进阶：`bin_links` 多入口 | ✅ | 一个 npm 包暴露多个 server 名（json/css/html 同属 `vscode-langservers-extracted`），只登记一条、其余走别名链接，避免同一包装三份 |
 
-测试：`zig build test` 113/113 通过（Debug，含 `std.testing.allocator` 泄漏检查）。
+测试：`zig build test` 115/115 通过（Debug，含 `std.testing.allocator` 泄漏检查）。
 
 端到端实测（2026-12-02，`LSPM_HOME=<项目>/.e2e/home`）：
 
@@ -546,6 +547,8 @@ Shell 补全实测：`completions bash` 通过 `bash -n` 语法检查；模拟 T
 锁文件健壮性实测：把 `lock.json` 改成非法 JSON / `[]` / `{"servers":42}` / 单条记录非对象 → 均报 `LockCorrupt` 并打印「锁文件已损坏…建议先备份」，**不再静默返回空锁**（原实现会在此后的 `save()` 里把所有记录抹掉）。
 配置容错实测：`config.yaml` 用 tab 缩进 → 打印「警告: 配置文件解析失败（TabIndentNotAllowed），本次按空配置处理」，命令仍正常执行。
 npm-install 实测：`bash-language-server` → `5.8.1`、`pyright` → `1.1.414`，产物落在 `servers/<name>@<ver>/node_modules/.bin/<name>`；`list` 显示 VALID=yes；`doctor` 两者均 OK（pyright 走 `probe: none` 静态校验，因为它传 `--version` 只会得到 "Connection input stream is not set" 并退出 1）；删掉 `lock.json` 后 `lock --rebuild` 能凭目录结构恢复两条记录，且 sha256 与原锁**逐字节一致**；`upgrade --dry-run` 走 `npm view` 正确报「已是最新」。
+npm 全量实测（node 系 6 个 server）：`yaml-language-server` 2.0.0、`emmet-language-server` 2.8.0、`tailwindcss-language-server` 0.16.0、`json-language-server` 4.10.0，全部 `doctor` OK。
+**踩坑**：`@zed-industries/vscode-langservers-extracted` 4.10.8 那次 npm 发布是坏的——`files` 只声明 `packages/` 和 `bin/`，但 bin 脚本 `require('../lib/json-language-server/node/jsonServerMain.js')`，而 `lib/` 没进包（`packages/` 里只有 `html`），装完直接 `Cannot find module` 退出 1。改用官方 `vscode-langservers-extracted`（Zed 自己也是用它，4.10.0）后正常。
 Neovim 端到端实测：`clangd` / `gopls` / `lua_ls` / `rust_analyzer` / `bashls` / `pyright` 六个 server 的 `cmd` 全部指向 `~/.lspm/...`，`initialized=true`，`textDocument/documentSymbol` 分别返回 3/3/3/3/2/2 个符号（clangd/gopls/lua_ls/rust_analyzer 的 `server_info` 分别自报 23.1.0 / v0.24.0 / sumneko.lua 3.19.2 / 0.3.3138-standalone）。
 
 ### 编辑器集成：为什么需要 `~/.lspm/bin`
@@ -558,7 +561,7 @@ Neovim 端到端实测：`clangd` / `gopls` / `lua_ls` / `rust_analyzer` / `bash
 ```
 
 `install` / `uninstall` / `upgrade` / `lock` 结束时都会自动重建，所以升级后
-编辑器配置不用动。实测 `lspm link` 输出 8 条入口，`env -i PATH=/usr/bin:/bin`
+编辑器配置不用动。实测 `lspm link` 输出 14 条入口，`env -i PATH=/usr/bin:/bin`
 （模拟不继承 shell 初始化的进程）下逐个发 LSP `initialize` 全部握手成功：
 
 | 入口 | capabilities | serverInfo |
@@ -571,6 +574,27 @@ Neovim 端到端实测：`clangd` / `gopls` / `lua_ls` / `rust_analyzer` / `bash
 | bash-language-server | 11 | （未上报） |
 | pyright | 16 | （未上报） |
 | basedpyright | 21 | basedpyright 1.40.2 |
+| json-language-server | 11 | （未上报） |
+| vscode-css-language-server | 15 | （未上报） |
+| vscode-html-language-server | 16 | （未上报） |
+| yaml-language-server | 16 | yaml-language-server 2.0.0 |
+| emmet-language-server | 2 | （未上报） |
+| tailwindcss-language-server | 8 | （未上报） |
+
+后 6 个是 Zed 原本自己用 npm 装到 `~/.local/share/zed/languages/` 下的 node 系
+server。其中 css / html 和 json 是**同一个 npm 包**，如果按 server 名逐个登记，
+同一个 90 MB 的包会被装三份。所以 registry 里只登记 `json-language-server` 一条，
+另外两个用 `bin_links` 声明成别名：
+
+```yaml
+bin_links:
+  vscode-css-language-server: vscode-css-language-server
+  vscode-html-language-server: vscode-html-language-server
+```
+
+`link` 会在 `~/.lspm/bin/` 下补建这两个名字的软链接，指向同一份安装里的不同文件；
+`resolve vscode-css-language-server` 命中别名时会把 `bin_path` 换成
+`…/node_modules/.bin/vscode-css-language-server`，`install_valid` 重新判定。
 
 **Zed（WSL 远程）**：远程模式下 LSP 进程跑在 WSL 里，且 WSL 侧的
 `~/.config/zed/settings.json`（server settings）优先级高于 Windows 侧配置，
@@ -582,10 +606,33 @@ Neovim 端到端实测：`clangd` / `gopls` / `lua_ls` / `rust_analyzer` / `bash
         "Starting ZLS      0.17.0 @ '/home/warmflux/.lspm/bin/zls'"
 ```
 
+node 系 server 的启动方式不一样，日志里能看出 Zed 是用「自己的 node 运行时 +
+脚本路径」拼命令的：
+
+```
+切到 lspm 前  binary path: "/home/warmflux/.local/share/mise/installs/node/24/bin/node"
+              args: ["/home/warmflux/.local/share/zed/languages/yaml-language-server/…", "--stdio"]
+切到 lspm 后  binary path: "/home/warmflux/.lspm/bin/yaml-language-server"
+              args: ["--stdio"]
+```
+
+实测进程表确认：
+
+```
+46534  /home/warmflux/.lspm/bin/zls
+92268  node /home/warmflux/.lspm/bin/yaml-language-server --stdio
+```
+
 Zed 侧还关掉了自己的 LSP 获取行为：`rust-analyzer` 加
 `ignore_system_version: true`（不再查 PATH、不再下载自带版本）、
 `suggest_extensions: false`、`auto_install_extensions: {}`、
 `auto_update_extensions` 里把 lua/zig/java/html/emmet 锁版本。
+WSL 侧 `settings.json` 共 14 条 `lsp.<name>.binary.path`，全部指向 `~/.lspm/bin/<name>`。
+
+另外把 `~/.lspm/bin` 前置进了 `PATH`（`.bashrc` 里一个幂等 `case` 守卫，
+`.bash_profile` 已 source `.bashrc`，改一处即可），终端里可以直接敲
+`zls --version` / `yaml-language-server --stdio`。
+
 唯一例外是 Java 的 `jdtls`：它不是单文件分发（带 Python 启动器的大压缩包），
 lspm registry 暂未纳入，仍由 java 扩展自行下载。
 

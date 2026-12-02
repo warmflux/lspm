@@ -1,0 +1,25 @@
+# Zed 的 JSON / CSS / HTML 三个 server 都来自同一个 npm 包
+# （vscode-langservers-extracted，装一份约 90 MB），
+# 所以只登记一条、用 bin_links 额外挂两条链接，避免重复下载三份。
+#
+# 包名用官方 vscode-langservers-extracted，不用 @zed-industries 的 fork：
+# 后者 4.10.8 那次发布是坏的（files 只含 packages/ 和 bin/，bin 脚本却
+# require ../lib/…，lib 没进包，装完直接 Cannot find module）。
+#
+# 注意名字对不上：Zed 里 JSON 的 server 叫 `json-language-server`，
+# 而 npm 包里的文件叫 `vscode-json-language-server`，所以这里必须分开写。
+name: json-language-server
+display_name: VS Code Language Servers (JSON / CSS / HTML)
+os_support: [linux]
+install_type: npm-install
+repo: hrsh7th/vscode-langservers-extracted
+package: vscode-langservers-extracted
+asset_template: ""
+binary_path: "vscode-json-language-server"
+checksum_type: none
+default_args: [--stdio]
+# 这些 server 是 vscode-languageserver 的 stdio 实现，没有 --version 开关
+probe: none
+bin_links:
+  vscode-css-language-server: vscode-css-language-server
+  vscode-html-language-server: vscode-html-language-server

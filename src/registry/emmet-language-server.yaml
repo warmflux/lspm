@@ -1,0 +1,12 @@
+# Emmet 由 Zed 的 emmet 扩展提供，server 名 `emmet-language-server`。
+name: emmet-language-server
+display_name: Emmet Language Server
+os_support: [linux]
+install_type: npm-install
+repo: olrtg/emmet-language-server
+package: "@olrtg/emmet-language-server"
+asset_template: ""
+binary_path: "emmet-language-server"
+checksum_type: none
+default_args: [--stdio]
+probe: none

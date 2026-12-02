@@ -13,6 +13,7 @@ const Io = std.Io;
 
 const fsutil = @import("fsutil.zig");
 const lock_mod = @import("lock.zig");
+const registry = @import("registry.zig");
 
 pub const Skipped = struct {
     name: []const u8,
@@ -40,6 +41,10 @@ pub fn refresh(
     const dir = try fsutil.join(arena, &.{ home, "bin" });
     try Io.Dir.cwd().createDirPath(io, dir);
 
+    // bin_links 来自 registry，拿不到用户目录时退回内置条目
+    const catalog = registry.Catalog.load(arena, io, home) catch
+        try registry.Catalog.loadBuiltins(arena);
+
     var linked: std.ArrayList([]const u8) = .empty;
     var skipped: std.ArrayList(Skipped) = .empty;
 
@@ -58,6 +63,24 @@ pub fn refresh(
         Io.Dir.deleteFileAbsolute(io, link_path) catch {};
         try Io.Dir.symLinkAbsolute(io, entry.bin, link_path, .{});
         try linked.append(arena, name);
+
+        // 一个安装包提供多个 server 时，额外挂几条链接：
+        // 目标是与主二进制同目录下的另一个文件。
+        const meta = catalog.find(name) catch continue;
+        if (meta.bin_links.len == 0) continue;
+        const bin_dir = std.fs.path.dirname(entry.bin) orelse continue;
+
+        for (meta.bin_links) |bl| {
+            const target = try fsutil.join(arena, &.{ bin_dir, bl.bin });
+            if (!fsutil.exists(io, target)) {
+                try skipped.append(arena, .{ .name = bl.name, .reason = "同目录下没有该文件" });
+                continue;
+            }
+            const alias_path = try fsutil.join(arena, &.{ dir, bl.name });
+            Io.Dir.deleteFileAbsolute(io, alias_path) catch {};
+            try Io.Dir.symLinkAbsolute(io, target, alias_path, .{});
+            try linked.append(arena, bl.name);
+        }
     }
 
     // 先收集再删除：边遍历边删会让 readdir 漏条目

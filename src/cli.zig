@@ -377,13 +377,14 @@ fn cmdResolve(ctx: Context, args: []const [:0]const u8) !u8 {
     // 自定义 registry 放在数据目录下，所以这里取不到 home 时退化为只用内置条目。
     const home_probe = fsutil.lspmHome(ctx.arena, ctx.env) catch null;
     const catalog = try loadCatalog(ctx, home_probe);
-    const meta = catalog.find(target) catch |e| switch (e) {
+    const match = catalog.findAny(target) catch |e| switch (e) {
         error.UnknownServer => {
             try ctx.err.print("lspm: 未知 LSP '{s}'\n", .{target});
             return ExitCode.failure;
         },
         else => return e,
     };
+    const meta = match.meta;
 
     const home = (try lspmHomeOrReport(ctx)) orelse return ExitCode.failure;
     const lock = (try loadLockOrReport(ctx, home)) orelse return ExitCode.failure;
@@ -394,7 +395,16 @@ fn cmdResolve(ctx: Context, args: []const [:0]const u8) !u8 {
     // registry 默认值 ← 全局 config.yaml ← 工作区 .lspm.yaml
     const merged = try config_mod.mergeServer(ctx.arena, cfg.get(meta.name), ws.get(meta.name));
 
-    const r = try resolve_mod.resolve(ctx.arena, ctx.io, meta, &lock, merged);
+    var r = try resolve_mod.resolve(ctx.arena, ctx.io, meta, &lock, merged);
+
+    // 命中的是 bin_links 别名：把 bin 换成同一目录下的那个文件
+    if (match.alias) |bl| {
+        if (std.fs.path.dirname(r.bin_path)) |bin_dir| {
+            r.bin_path = try fsutil.join(ctx.arena, &.{ bin_dir, bl.bin });
+            r.install_valid = fsutil.exists(ctx.io, r.bin_path);
+        }
+        r.name = bl.name;
+    }
 
     if (as_json) {
         try resolve_mod.writeJson(ctx.out, r);

@@ -1,0 +1,13 @@
+# Tailwind CSS 的 server。包名带 scope，注意别写成 tailwindcss-language-server。
+# 这个包同时导出 css-language-server，这里用不到，不挂。
+name: tailwindcss-language-server
+display_name: Tailwind CSS Language Server
+os_support: [linux]
+install_type: npm-install
+repo: tailwindlabs/tailwindcss-intellisense
+package: "@tailwindcss/language-server"
+asset_template: ""
+binary_path: "tailwindcss-language-server"
+checksum_type: none
+default_args: [--stdio]
+probe: none

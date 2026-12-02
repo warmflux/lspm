@@ -71,9 +71,18 @@ pub const ServerMeta = struct {
     default_env: []const EnvPair,
     /// doctor 探活方式，默认走版本探测。
     probe_mode: ProbeMode = .auto,
+    /// 同一个安装包额外提供的入口：`链接名 -> 同目录下的文件名`。
+    ///
+    /// 有些包一个包装了好几个 server（`@zed-industries/vscode-langservers-extracted`
+    /// 里就有 json / css / html 三个，94 MB），逐个登记会重复下载；
+    /// 而且编辑器用的名字未必等于 npm 里的文件名（Zed 叫 `json-language-server`，
+    /// npm 里的文件是 `vscode-json-language-server`），所以要能分别指定。
+    bin_links: []const BinLink = &.{},
 
     pub const ArchPair = struct { from: []const u8, to: []const u8 };
     pub const EnvPair = struct { key: []const u8, value: []const u8 };
+    /// `bin_links` 的一条：`name` 是暴露给编辑器的入口名，`bin` 是同目录下的真实文件名。
+    pub const BinLink = struct { name: []const u8, bin: []const u8 };
 
     /// 取该架构在上游资产命名中的写法，未配置则回落到标准名。
     pub fn archToken(self: ServerMeta, arch: platform.Arch) []const u8 {
@@ -108,6 +117,10 @@ pub const sources = [_]Source{
     .{ .name = "bash-language-server", .yaml = @embedFile("registry/bash-language-server.yaml") },
     .{ .name = "pyright", .yaml = @embedFile("registry/pyright.yaml") },
     .{ .name = "basedpyright", .yaml = @embedFile("registry/basedpyright.yaml") },
+    .{ .name = "json-language-server", .yaml = @embedFile("registry/json-language-server.yaml") },
+    .{ .name = "yaml-language-server", .yaml = @embedFile("registry/yaml-language-server.yaml") },
+    .{ .name = "emmet-language-server", .yaml = @embedFile("registry/emmet-language-server.yaml") },
+    .{ .name = "tailwindcss-language-server", .yaml = @embedFile("registry/tailwindcss-language-server.yaml") },
 };
 
 /// 所有内置 LSP 名（编译期生成）。
@@ -157,6 +170,7 @@ pub fn load(arena: std.mem.Allocator, src: []const u8) Error!ServerMeta {
         .default_args = try optionalStringList(arena, doc, "default_args"),
         .default_env = try parseEnv(arena, doc),
         .probe_mode = probe_mode,
+        .bin_links = try parseBinLinks(arena, doc),
     };
 }
 
@@ -185,8 +199,13 @@ pub const Warning = struct {
     reason: []const u8,
 };
 
+/// `Catalog.findAny` 的结果：命中的条目，以及（可选）命中的 `bin_links` 别名。
+pub const Match = struct {
+    meta: ServerMeta,
+    alias: ?ServerMeta.BinLink = null,
+};
+
 /// 内置 + 用户自定义 registry 的合并视图。
-///
 /// 用户目录是 `<home>/registry/*.yaml`，按 `name` 字段覆盖同名内置条目；
 /// 名字不冲突的则是新增 LSP，无需改源码重编译。
 pub const Catalog = struct {
@@ -219,6 +238,20 @@ pub const Catalog = struct {
     pub fn find(self: Catalog, name: []const u8) Error!ServerMeta {
         for (self.servers) |m| {
             if (std.mem.eql(u8, m.name, name)) return m;
+        }
+        return error.UnknownServer;
+    }
+
+    /// 按主名字或 `bin_links` 里的入口名查找。
+    /// 命中 `bin_links` 时 `alias` 非空，调用方据此把 bin 路径换成别名对应的文件。
+    pub fn findAny(self: Catalog, name: []const u8) Error!Match {
+        for (self.servers) |m| {
+            if (std.mem.eql(u8, m.name, name)) return .{ .meta = m };
+        }
+        for (self.servers) |m| {
+            for (m.bin_links) |link| {
+                if (std.mem.eql(u8, link.name, name)) return .{ .meta = m, .alias = link };
+            }
         }
         return error.UnknownServer;
     }
@@ -399,6 +432,17 @@ fn parseEnv(arena: std.mem.Allocator, doc: yaml_min.Value) Error![]const ServerM
     const out = try arena.alloc(ServerMeta.EnvPair, entries.len);
     for (entries, 0..) |e, i| {
         out[i] = .{ .key = e.key, .value = e.value.asString() orelse return error.InvalidField };
+    }
+    return out;
+}
+
+/// `bin_links` 是「链接名: 同目录文件名」的映射表。
+fn parseBinLinks(arena: std.mem.Allocator, doc: yaml_min.Value) Error![]const ServerMeta.BinLink {
+    const v = doc.get("bin_links") orelse return &.{};
+    const entries = v.entries();
+    const out = try arena.alloc(ServerMeta.BinLink, entries.len);
+    for (entries, 0..) |e, i| {
+        out[i] = .{ .name = e.key, .bin = e.value.asString() orelse return error.InvalidField };
     }
     return out;
 }
@@ -710,4 +754,70 @@ test "probe 默认 auto，pyright 声明为 none" {
     try testing.expectEqual(ProbeMode.none, ProbeMode.parse("none").?);
     try testing.expectEqual(ProbeMode.auto, ProbeMode.parse("auto").?);
     try testing.expect(ProbeMode.parse("bogus") == null);
+}
+
+test "bin_links 把多入口包压成一条登记" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 一个 ~90MB 的 npm 包里装着 json/css/html 三个 server，
+    // 只登记一条，另两个走 bin_links，避免同一包被装三份。
+    const json = try find(arena, "json-language-server");
+    try testing.expectEqual(InstallType.npm_install, json.install_type);
+    // 用官方包，@zed-industries 的 fork 4.10.8 发布缺 lib/，装完跑不起来
+    try testing.expectEqualStrings("vscode-langservers-extracted", json.package);
+    try testing.expectEqualStrings("vscode-json-language-server", json.binary_path);
+    try testing.expectEqual(@as(usize, 2), json.bin_links.len);
+
+    try testing.expectEqualStrings("vscode-css-language-server", json.bin_links[0].name);
+    try testing.expectEqualStrings("vscode-css-language-server", json.bin_links[0].bin);
+    try testing.expectEqualStrings("vscode-html-language-server", json.bin_links[1].name);
+    try testing.expectEqualStrings("vscode-html-language-server", json.bin_links[1].bin);
+
+    // 单入口条目不该凭空长出别名
+    try testing.expectEqual(@as(usize, 0), (try find(arena, "zls")).bin_links.len);
+    try testing.expectEqual(@as(usize, 0), (try find(arena, "yaml-language-server")).bin_links.len);
+
+    // 其余三个 node server 的自洽性
+    const yaml_ls = try find(arena, "yaml-language-server");
+    try testing.expectEqualStrings("yaml-language-server", yaml_ls.package);
+    try testing.expectEqualStrings("--stdio", yaml_ls.default_args[0]);
+    try testing.expectEqual(ProbeMode.none, yaml_ls.probe_mode);
+
+    const emmet = try find(arena, "emmet-language-server");
+    try testing.expectEqualStrings("@olrtg/emmet-language-server", emmet.package);
+    try testing.expectEqualStrings("emmet-language-server", emmet.binary_path);
+
+    const tw = try find(arena, "tailwindcss-language-server");
+    try testing.expectEqualStrings("@tailwindcss/language-server", tw.package);
+    try testing.expectEqualStrings("tailwindcss-language-server", tw.binary_path);
+}
+
+test "findAny 主名优先、别名回落" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cat = try Catalog.loadBuiltins(arena);
+
+    // 主名字命中：alias 为空，调用方直接用 entry.bin
+    const zls = try cat.findAny("zls");
+    try testing.expectEqualStrings("zls", zls.meta.name);
+    try testing.expect(zls.alias == null);
+
+    // 别名命中：meta 仍是登记条目，alias 指向同目录下真正的二进制
+    const css = try cat.findAny("vscode-css-language-server");
+    try testing.expectEqualStrings("json-language-server", css.meta.name);
+    try testing.expectEqualStrings("vscode-css-language-server", css.alias.?.name);
+    try testing.expectEqualStrings("vscode-css-language-server", css.alias.?.bin);
+
+    const html = try cat.findAny("vscode-html-language-server");
+    try testing.expectEqualStrings("json-language-server", html.meta.name);
+    try testing.expectEqualStrings("vscode-html-language-server", html.alias.?.bin);
+
+    // 主名字优先于别名：即便将来某个别名和别的条目主名撞车，也先命中主名
+    try testing.expectEqualStrings("json-language-server", (try cat.findAny("json-language-server")).meta.name);
+
+    try testing.expectError(error.UnknownServer, cat.findAny("no-such-server"));
 }
