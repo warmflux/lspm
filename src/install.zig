@@ -18,6 +18,8 @@ pub const Error = error{
     GoToolchainMissing,
     GoInstallFailed,
     VersionUnknown,
+    /// 指定版本在上游查不到（含 `v` 前缀两种写法都试过）。
+    VersionNotFound,
 } || registry.Error || fsutil.Error || download.Error;
 
 pub const Options = struct {
@@ -32,6 +34,29 @@ pub const Options = struct {
     /// 父进程环境变量，`go install` 需要继承后再注入 GOBIN。
     env: ?*const std.process.Environ.Map = null,
 };
+
+/// 查询 release 元数据。用户给的版本号可能多写或少写 `v` 前缀，
+/// 404 时换另一种写法再试一次；两种都不存在才报 `VersionNotFound`。
+fn resolveRelease(
+    io: Io,
+    arena: std.mem.Allocator,
+    meta: registry.ServerMeta,
+    opts: Options,
+) !download.Release {
+    return download.releaseInfo(io, arena, meta.repo, opts.version, opts.proxy) catch |e| switch (e) {
+        error.ReleaseNotFound => {
+            // 查的是 latest 却 404：说明该仓库根本没有 release
+            const want = opts.version orelse return e;
+            const alt = try registry.altTag(arena, want);
+            if (std.mem.eql(u8, alt, want)) return error.VersionNotFound;
+            return download.releaseInfo(io, arena, meta.repo, alt, opts.proxy) catch |e2| switch (e2) {
+                error.ReleaseNotFound => error.VersionNotFound,
+                else => e2,
+            };
+        },
+        else => e,
+    };
+}
 
 /// 安装一个 LSP，返回写入锁文件的条目。
 pub fn install(
@@ -54,7 +79,7 @@ pub fn install(
     }
 
     // 1. 版本 + 资产清单（一次 API 调用同时拿到 tag 与各资产的 sha256）
-    const rel = try download.releaseInfo(io, arena, meta.repo, opts.version, opts.proxy);
+    const rel = try resolveRelease(io, arena, meta, opts);
     const tag = rel.tag;
     const version = registry.normalizeVersion(tag);
     try out.print("→ {s} {s}\n", .{ meta.name, tag });
@@ -110,8 +135,14 @@ pub fn install(
     try out.print("  extract → {s}\n", .{tmp_dir});
     try fsutil.extract(io, cache_path, tmp_dir);
 
-    // 5. 定位并授权二进制
+    // 单文件 .gz 解出来的名字带架构后缀（rust-analyzer-x86_64-unknown-linux-gnu），
+    // 改成 registry 期望的名字，避免二进制名里拖一串 target triple。
     const bin_rel = try registry.binaryRelPath(arena, meta, tag, os, arch);
+    if (fsutil.ArchiveKind.fromName(asset_name) == .gz) {
+        try renameSingleFile(io, arena, tmp_dir, std.fs.path.basename(bin_rel));
+    }
+
+    // 5. 定位并授权二进制
     const bin_tmp = try fsutil.join(arena, &.{ tmp_dir, bin_rel });
     if (!fsutil.exists(io, bin_tmp)) return error.BinaryNotFound;
 
@@ -271,6 +302,35 @@ fn fileSize(io: Io, path: []const u8) !u64 {
     defer file.close(io);
     const st = try file.stat(io);
     return st.size;
+}
+
+/// `.gz` 单文件解压后目录里只有一个文件，把它改名成 `want`（名字相同则不动）。
+/// 只处理「目录里恰好一个普通文件」的情况，多个文件时保持原样交给后续定位。
+fn renameSingleFile(
+    io: Io,
+    arena: std.mem.Allocator,
+    dir_path: []const u8,
+    want: []const u8,
+) !void {
+    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+
+    var only: ?[]const u8 = null;
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        count += 1;
+        if (count > 1) return; // 不止一个文件，不猜
+        only = try arena.dupe(u8, entry.name);
+    }
+
+    const name = only orelse return;
+    if (std.mem.eql(u8, name, want)) return;
+
+    const from = try fsutil.join(arena, &.{ dir_path, name });
+    const to = try fsutil.join(arena, &.{ dir_path, want });
+    try Io.Dir.renameAbsolute(from, to, io);
 }
 
 // ---------------------------------------------------------------------------

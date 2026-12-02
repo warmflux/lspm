@@ -5,6 +5,9 @@ const Io = std.Io;
 
 pub const Error = error{
     HttpStatus,
+    /// release API 返回 404：指定的 tag 在上游不存在。
+    /// 与 `HttpStatus` 分开，才能告诉用户「版本号写错了」而不是「下载失败」。
+    ReleaseNotFound,
     ChecksumMismatch,
     MissingTagName,
     ResponseTooLarge,
@@ -180,6 +183,7 @@ fn fetchOnce(
 }
 
 /// 拉取文本响应（用于 GitHub API）。
+/// 404 单独映射成 `ReleaseNotFound`，其余非 200 仍是 `HttpStatus`。
 pub fn fetchAlloc(
     io: Io,
     gpa: std.mem.Allocator,
@@ -200,6 +204,7 @@ pub fn fetchAlloc(
         .response_writer = &aw.writer,
         .extra_headers = &ua_headers,
     });
+    if (result.status == .not_found) return error.ReleaseNotFound;
     if (result.status != .ok) return error.HttpStatus;
     if (aw.written().len > limit) return error.ResponseTooLarge;
     return aw.toOwnedSlice();

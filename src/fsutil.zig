@@ -14,12 +14,17 @@ pub const ArchiveKind = enum {
     tar_gz,
     tar_xz,
     zip,
+    /// 单个 gzip 压缩的可执行文件（rust-analyzer 这种）。
+    /// 解压后就是二进制本身，没有目录结构。
+    gz,
 
     /// 按文件扩展名判断归档类型。
+    /// `.tar.gz` 必须先于 `.gz` 判断，否则会被误判成单文件。
     pub fn fromName(name: []const u8) ?ArchiveKind {
         if (std.mem.endsWith(u8, name, ".tar.gz") or std.mem.endsWith(u8, name, ".tgz")) return .tar_gz;
         if (std.mem.endsWith(u8, name, ".tar.xz") or std.mem.endsWith(u8, name, ".txz")) return .tar_xz;
         if (std.mem.endsWith(u8, name, ".zip")) return .zip;
+        if (std.mem.endsWith(u8, name, ".gz")) return .gz;
         return null;
     }
 };
@@ -97,6 +102,23 @@ pub fn extract(io: Io, archive_path: []const u8, dest_dir: []const u8) !void {
         },
         // std.zip 的 getFilename 已拒绝绝对路径与 `..` 段，无需额外校验。
         .zip => try std.zip.extract(dest, &fr, .{}),
+        // 单文件 gzip：解出来就是二进制本身，文件名去掉 `.gz`
+        .gz => {
+            const base = std.fs.path.basename(archive_path);
+            const out_name = base[0 .. base.len - ".gz".len];
+            if (out_name.len == 0 or !isSafeRelPath(out_name)) return error.UnsafeArchivePath;
+
+            var out = try dest.createFile(io, out_name, .{ .truncate = true });
+            defer out.close(io);
+
+            var write_buf: [64 * 1024]u8 = undefined;
+            var fw = out.writer(io, &write_buf);
+
+            var flate_buf: [std.compress.flate.max_window_len]u8 = undefined;
+            var decomp = std.compress.flate.Decompress.init(&fr.interface, .gzip, &flate_buf);
+            _ = try decomp.reader.streamRemaining(&fw.interface);
+            try fw.interface.flush();
+        },
     }
 }
 
@@ -141,6 +163,16 @@ pub fn removeTree(io: Io, path: []const u8) !void {
     try Io.Dir.cwd().deleteTree(io, path);
 }
 
+/// 读取整个文件到 `arena`。
+pub fn readFileAlloc(arena: std.mem.Allocator, io: Io, path: []const u8) ![]const u8 {
+    var file = try Io.Dir.openFileAbsolute(io, path, .{});
+    defer file.close(io);
+
+    var read_buf: [16 * 1024]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
+    return reader.interface.allocRemaining(arena, .unlimited);
+}
+
 // ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
@@ -153,6 +185,10 @@ test "归档类型识别" {
     try testing.expectEqual(ArchiveKind.tar_xz, ArchiveKind.fromName("zls-x86_64-linux.tar.xz").?);
     try testing.expectEqual(ArchiveKind.zip, ArchiveKind.fromName("clangd-linux-23.1.0.zip").?);
     try testing.expect(ArchiveKind.fromName("a.7z") == null);
+
+    // 单文件 gzip；`.tar.gz` 必须仍然优先判成 tar_gz
+    try testing.expectEqual(ArchiveKind.gz, ArchiveKind.fromName("rust-analyzer-x86_64-unknown-linux-gnu.gz").?);
+    try testing.expectEqual(ArchiveKind.tar_gz, ArchiveKind.fromName("lua.tar.gz").?);
 }
 
 test "路径穿越防护" {
@@ -213,4 +249,72 @@ test "extract 拒绝不支持的归档与损坏内容" {
     const bad_gz = g_buf[0..try tmp.dir.realPathFile(io, "bad.tar.gz", &g_buf)];
     const result = extract(io, bad_gz, dir_path);
     if (result) |_| return error.ExpectedExtractFailure else |_| {}
+}
+
+test "extract 解开单文件 gzip 并去掉 .gz 后缀" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // "hello-lspm" 的 gzip 流（gzip -n，时间戳为 0，字节固定）
+    const gz_bytes = [_]u8{
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xcb, 0x48,
+        0xcd, 0xc9, 0xc9, 0xd7, 0xcd, 0x29, 0x2e, 0xc8, 0x05, 0x00, 0xe7, 0xd7,
+        0x94, 0x07, 0x0a, 0x00, 0x00, 0x00,
+    };
+    try tmp.dir.writeFile(io, .{ .sub_path = "ra-x86_64.gz", .data = &gz_bytes });
+
+    var src_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const src = try std.heap.page_allocator.dupe(u8, src_buf[0..try tmp.dir.realPathFile(io, "ra-x86_64.gz", &src_buf)]);
+    defer std.heap.page_allocator.free(src);
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dest = try std.heap.page_allocator.dupe(u8, dir_buf[0..try tmp.dir.realPath(io, &dir_buf)]);
+    defer std.heap.page_allocator.free(dest);
+
+    try extract(io, src, dest);
+
+    // 输出文件名 = 去掉 .gz
+    var out_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const out_path = out_buf[0..try tmp.dir.realPathFile(io, "ra-x86_64", &out_buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const content = try readFileAlloc(arena_state.allocator(), io, out_path);
+    try testing.expectEqualStrings("hello-lspm", content);
+}
+
+test "extract 拒绝损坏的单文件 gzip" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.gz", .data = "not gzip at all" });
+
+    var src_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const src = try std.heap.page_allocator.dupe(u8, src_buf[0..try tmp.dir.realPathFile(io, "bad.gz", &src_buf)]);
+    defer std.heap.page_allocator.free(src);
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dest = try std.heap.page_allocator.dupe(u8, dir_buf[0..try tmp.dir.realPath(io, &dir_buf)]);
+    defer std.heap.page_allocator.free(dest);
+
+    // 具体错误名取决于 std 的实现（BadGzipHeader / TruncatedInput 等），
+    // 这里只要求「必须失败」，不能静默产出空文件。
+    if (extract(io, src, dest)) |_| return error.ExpectedExtractFailure else |_| {}
+}
+
+test "readFileAlloc 读回文件内容" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "abc" });
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPathFile(io, "x.txt", &buf)];
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("abc", try readFileAlloc(arena_state.allocator(), io, path));
 }

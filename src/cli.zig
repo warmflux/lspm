@@ -14,6 +14,7 @@ const gc_mod = @import("gc.zig");
 const upgrade_mod = @import("upgrade.zig");
 const workspace = @import("workspace.zig");
 const completions_mod = @import("completions.zig");
+const rebuild_mod = @import("rebuild.zig");
 
 /// 程序版本号，随发布更新。
 pub const version = "0.1.0";
@@ -36,7 +37,7 @@ pub const usage_text =
     \\  list                                        列出已安装的 LSP
     \\  resolve <name> [--format json]              解析 LSP 启动信息
     \\  uninstall <name>                            卸载 LSP
-    \\  lock                                        校验并刷新版本锁文件
+    \\  lock [--rebuild]                           校验锁文件；--rebuild 从 servers/ 恢复丢失记录
     \\  doctor [name]                               检查已安装 LSP 能否正常启动
     \\  upgrade [name] [--all] [--dry-run]          升级到上游最新版本
     \\  gc [--force]                                清理孤儿版本、残留临时目录与过期缓存
@@ -132,7 +133,7 @@ fn dispatch(ctx: Context, cmd: Command, rest: []const [:0]const u8) !u8 {
         .resolve => return cmdResolve(ctx, rest),
         .list => return cmdList(ctx),
         .uninstall => return cmdUninstall(ctx, rest),
-        .lock => return cmdLock(ctx),
+        .lock => return cmdLock(ctx, rest),
         .doctor => return cmdDoctor(ctx, rest),
         .upgrade => return cmdUpgrade(ctx, rest),
         .gc => return cmdGc(ctx, rest),
@@ -165,6 +166,16 @@ fn lspmHomeOrReport(ctx: Context) !?[]const u8 {
 
 fn lockPath(ctx: Context, home: []const u8) ![]const u8 {
     return fsutil.join(ctx.arena, &.{ home, "lock.json" });
+}
+
+/// 加载 registry：内置条目 + `~/.lspm/registry/*.yaml` 用户覆盖。
+/// 单个用户文件写坏只打印警告，不影响内置条目可用。
+fn loadCatalog(ctx: Context, home: ?[]const u8) !registry.Catalog {
+    const cat = try registry.Catalog.load(ctx.arena, ctx.io, home);
+    for (cat.warnings) |w| {
+        try ctx.err.print("lspm: 警告: 自定义 registry 跳过 {s}（{s}）\n", .{ w.file, w.reason });
+    }
+    return cat;
 }
 
 /// 读取工作区局部配置：从当前目录向上找 `.lspm.yaml`。
@@ -249,12 +260,13 @@ fn cmdInstall(ctx: Context, args: []const [:0]const u8) !u8 {
 
     const home = (try lspmHomeOrReport(ctx)) orelse return ExitCode.failure;
 
-    const meta = registry.find(ctx.arena, target) catch |e| switch (e) {
+    const catalog = try loadCatalog(ctx, home);
+    const meta = catalog.find(target) catch |e| switch (e) {
         error.UnknownServer => {
             try ctx.err.print("lspm: 未知 LSP '{s}'。可用: ", .{target});
-            for (registry.names, 0..) |n, idx| {
+            for (catalog.servers, 0..) |m, idx| {
                 if (idx > 0) try ctx.err.writeAll(", ");
-                try ctx.err.writeAll(n);
+                try ctx.err.writeAll(m.name);
             }
             try ctx.err.writeAll("\n");
             return ExitCode.failure;
@@ -304,8 +316,10 @@ fn describeInstallError(e: anyerror) []const u8 {
         error.BinaryNotFound => "解压后未找到预期二进制，registry 的 binary_path 可能过期",
         error.AssetNotFound => "上游 release 中找不到该架构的资产，registry 的 asset_template 可能过期",
         error.ChecksumMismatch => "SHA256 校验失败，安装包可能损坏",
+        error.VersionNotFound => "指定的版本在上游不存在（带不带 v 前缀都试过了）；去掉 --version 可安装最新版",
+        error.ReleaseNotFound => "上游仓库没有任何 release",
         error.HttpStatus => "下载失败（HTTP 非 200）",
-        error.UnsupportedArchive => "不支持的归档格式（当前支持 .tar.gz / .tar.xz）",
+        error.UnsupportedArchive => "不支持的归档格式（当前支持 .tar.gz / .tar.xz / .zip / .gz）",
         error.UnsafeArchivePath => "归档内存在不安全路径（../ 或绝对路径），已拒绝解压",
         error.MissingHomeDir => "无法确定 HOME 目录",
         error.NoAddressReturned => "域名解析失败（DNS），检查网络或镜像地址",
@@ -352,8 +366,11 @@ fn cmdResolve(ctx: Context, args: []const [:0]const u8) !u8 {
 
     const target = name orelse return usageError(ctx, "resolve 需要 LSP 名称，例如 `lspm resolve zls`");
 
-    // 先查 registry：名字错了就不必关心数据目录是否存在
-    const meta = registry.find(ctx.arena, target) catch |e| switch (e) {
+    // 先查 registry：名字错了就不必关心数据目录是否存在。
+    // 自定义 registry 放在数据目录下，所以这里取不到 home 时退化为只用内置条目。
+    const home_probe = fsutil.lspmHome(ctx.arena, ctx.env) catch null;
+    const catalog = try loadCatalog(ctx, home_probe);
+    const meta = catalog.find(target) catch |e| switch (e) {
         error.UnknownServer => {
             try ctx.err.print("lspm: 未知 LSP '{s}'\n", .{target});
             return ExitCode.failure;
@@ -440,11 +457,21 @@ fn cmdUninstall(ctx: Context, args: []const [:0]const u8) !u8 {
 // lock（校验并刷新）
 // ---------------------------------------------------------------------------
 
-fn cmdLock(ctx: Context) !u8 {
+fn cmdLock(ctx: Context, args: []const [:0]const u8) !u8 {
+    var rebuild = false;
+    for (args) |a| {
+        if (std.mem.eql(u8, a, "--rebuild")) {
+            rebuild = true;
+        } else {
+            return usageError(ctx, "lock 只接受 --rebuild");
+        }
+    }
+
     const home = (try lspmHomeOrReport(ctx)) orelse return ExitCode.failure;
     const lock_path = try lockPath(ctx, home);
     var lock = (try loadLockOrReport(ctx, home)) orelse return ExitCode.failure;
 
+    // 1. 剪掉二进制已不存在的记录
     var stale: std.ArrayList([]const u8) = .empty;
     var it = lock.servers.iterator();
     while (it.next()) |kv| {
@@ -452,11 +479,29 @@ fn cmdLock(ctx: Context) !u8 {
             try stale.append(ctx.arena, kv.key_ptr.*);
         }
     }
-
     for (stale.items) |name| {
         _ = lock.remove(name);
         try ctx.out.print("  - 移除失效记录 {s}\n", .{name});
     }
+
+    // 2. 从 servers/ 目录补回缺失记录
+    if (rebuild) {
+        const report = try rebuild_mod.scan(ctx.arena, ctx.io, home, &lock);
+        for (report.recovered) |r| {
+            try lock.put(r.name, r.entry);
+            try ctx.out.print(
+                "  + 恢复 {s} {s}（sha256 来源: {s}）\n",
+                .{ r.name, r.entry.version, r.sha_source },
+            );
+        }
+        for (report.skipped) |sk| {
+            try ctx.err.print("  ! 跳过 {s}: {s}\n", .{ sk.dir, sk.reason });
+        }
+        if (report.isEmpty() and stale.items.len == 0) {
+            try ctx.out.writeAll("（磁盘上没有可恢复的记录）\n");
+        }
+    }
+
     try lock.save(ctx.io, ctx.gpa, lock_path);
     try ctx.out.print("✓ lock.json 已刷新，共 {d} 条记录\n", .{lock.count()});
     return ExitCode.ok;
@@ -540,6 +585,7 @@ fn cmdUpgrade(ctx: Context, args: []const [:0]const u8) !u8 {
     const home = (try lspmHomeOrReport(ctx)) orelse return ExitCode.failure;
     const lock_path = try lockPath(ctx, home);
     var lock = (try loadLockOrReport(ctx, home)) orelse return ExitCode.failure;
+    const catalog = try loadCatalog(ctx, home);
 
     const cfg = try loadConfigOrWarn(ctx, home);
 
@@ -563,7 +609,7 @@ fn cmdUpgrade(ctx: Context, args: []const [:0]const u8) !u8 {
     var changed: usize = 0;
     for (targets.items) |target| {
         const entry = lock.get(target).?;
-        const meta = registry.find(ctx.arena, target) catch {
+        const meta = catalog.find(target) catch {
             try ctx.out.print("{s:<24} {s:<12} {s}\n", .{ target, entry.version, "registry 中已无此条目" });
             continue;
         };

@@ -4,8 +4,10 @@
 //! （PLAN.md §2.4）。
 
 const std = @import("std");
+const Io = std.Io;
 const yaml_min = @import("yaml_min.zig");
 const platform = @import("platform.zig");
+const fsutil = @import("fsutil.zig");
 
 /// 安装方式。MVP 只实现 `github_release`。
 pub const InstallType = enum {
@@ -74,6 +76,7 @@ pub const sources = [_]Source{
     .{ .name = "clangd", .yaml = @embedFile("registry/clangd.yaml") },
     .{ .name = "zls", .yaml = @embedFile("registry/zls.yaml") },
     .{ .name = "gopls", .yaml = @embedFile("registry/gopls.yaml") },
+    .{ .name = "rust-analyzer", .yaml = @embedFile("registry/rust-analyzer.yaml") },
 };
 
 /// 所有内置 LSP 名（编译期生成）。
@@ -139,6 +142,108 @@ pub fn loadAll(arena: std.mem.Allocator) Error![]ServerMeta {
     return out;
 }
 
+/// 用户自定义 registry 里被跳过的一条。
+pub const Warning = struct {
+    file: []const u8,
+    reason: []const u8,
+};
+
+/// 内置 + 用户自定义 registry 的合并视图。
+///
+/// 用户目录是 `<home>/registry/*.yaml`，按 `name` 字段覆盖同名内置条目；
+/// 名字不冲突的则是新增 LSP，无需改源码重编译。
+pub const Catalog = struct {
+    servers: []ServerMeta = &.{},
+    warnings: []const Warning = &.{},
+
+    /// `home` 为 null 时只加载内置条目（拿不到数据目录也要能用）。
+    pub fn load(
+        arena: std.mem.Allocator,
+        io: Io,
+        home: ?[]const u8,
+    ) !Catalog {
+        var list: std.ArrayList(ServerMeta) = .empty;
+        try list.appendSlice(arena, try loadAll(arena));
+
+        var warnings: std.ArrayList(Warning) = .empty;
+        if (home) |h| try loadUserDir(arena, io, h, &list, &warnings);
+
+        return .{
+            .servers = try list.toOwnedSlice(arena),
+            .warnings = try warnings.toOwnedSlice(arena),
+        };
+    }
+
+    /// 只加载内置条目。
+    pub fn loadBuiltins(arena: std.mem.Allocator) Error!Catalog {
+        return .{ .servers = try loadAll(arena) };
+    }
+
+    pub fn find(self: Catalog, name: []const u8) Error!ServerMeta {
+        for (self.servers) |m| {
+            if (std.mem.eql(u8, m.name, name)) return m;
+        }
+        return error.UnknownServer;
+    }
+
+    pub fn names(self: Catalog, arena: std.mem.Allocator) ![]const []const u8 {
+        const out = try arena.alloc([]const u8, self.servers.len);
+        for (self.servers, 0..) |m, i| out[i] = m.name;
+        return out;
+    }
+
+    pub fn count(self: Catalog) usize {
+        return self.servers.len;
+    }
+};
+
+/// 读取 `<home>/registry/*.yaml` 并合并进 `list`（同名覆盖）。
+/// 单个文件出错只记一条 warning，不影响其余条目。
+fn loadUserDir(
+    arena: std.mem.Allocator,
+    io: Io,
+    home: []const u8,
+    list: *std.ArrayList(ServerMeta),
+    warnings: *std.ArrayList(Warning),
+) !void {
+    const dir_path = try fsutil.join(arena, &.{ home, "registry" });
+    if (!fsutil.exists(io, dir_path)) return;
+
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch |e| {
+        try warnings.append(arena, .{ .file = dir_path, .reason = @errorName(e) });
+        return;
+    };
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".yaml")) continue;
+
+        const full = try fsutil.join(arena, &.{ dir_path, entry.name });
+        const src = fsutil.readFileAlloc(arena, io, full) catch |e| {
+            try warnings.append(arena, .{ .file = full, .reason = @errorName(e) });
+            continue;
+        };
+
+        const meta = load(arena, src) catch |e| {
+            try warnings.append(arena, .{ .file = full, .reason = @errorName(e) });
+            continue;
+        };
+
+        // 同名覆盖：用户目录优先于内置
+        var replaced = false;
+        for (list.items) |*existing| {
+            if (std.mem.eql(u8, existing.name, meta.name)) {
+                existing.* = meta;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) try list.append(arena, meta);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 模板渲染
 // ---------------------------------------------------------------------------
@@ -176,6 +281,16 @@ pub fn render(arena: std.mem.Allocator, tmpl: []const u8, vars: []const Var) Err
 pub fn normalizeVersion(tag: []const u8) []const u8 {
     if (tag.len > 1 and tag[0] == 'v' and std.ascii.isDigit(tag[1])) return tag[1..];
     return tag;
+}
+
+/// 同一个版本的另一种 tag 写法：带 `v` 的去掉、不带的加上。
+/// 上游 tag 前缀不统一（有的 `v0.17.0`、有的 `0.17.0`），用户不可能都记住，
+/// 查不到时拿这个变体再试一次。
+pub fn altTag(arena: std.mem.Allocator, tag: []const u8) ![]const u8 {
+    // 空串或单个 "v" 没有有意义的另一种写法，原样返回（调用方会判定为同一个而放弃重试）
+    if (tag.len <= 1) return arena.dupe(u8, tag);
+    if (tag[0] == 'v') return arena.dupe(u8, tag[1..]);
+    return std.mem.concat(arena, u8, &.{ "v", tag });
 }
 
 /// 渲染资产文件名。
@@ -339,6 +454,20 @@ test "版本号规范化" {
     try testing.expectEqualStrings("v", normalizeVersion("v"));
 }
 
+test "altTag 生成另一种前缀写法" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqualStrings("0.17.0", try altTag(arena, "v0.17.0"));
+    try testing.expectEqualStrings("v0.17.0", try altTag(arena, "0.17.0"));
+    // 日期型 tag（rust-analyzer 那种）同样加 v 再试
+    try testing.expectEqualStrings("v2026-11-30", try altTag(arena, "2026-11-30"));
+    // 空串与单个 v 没有有意义的变体，原样返回
+    try testing.expectEqualStrings("", try altTag(arena, ""));
+    try testing.expectEqualStrings("v", try altTag(arena, "v"));
+}
+
 test "go-install 类型的 gopls 已登记" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -349,4 +478,138 @@ test "go-install 类型的 gopls 已登记" {
     try testing.expectEqualStrings("golang.org/x/tools/gopls", gopls.package);
     try testing.expectEqual(@as(usize, 1), gopls.default_env.len);
     try testing.expectEqualStrings("GO111MODULE", gopls.default_env[0].key);
+}
+
+// ---------------------------------------------------------------------------
+// Catalog（内置 + 用户自定义）测试
+// ---------------------------------------------------------------------------
+
+/// 在临时 home 下写一份自定义 registry，返回 home 绝对路径。
+fn writeUserRegistry(
+    arena: std.mem.Allocator,
+    io: Io,
+    tmp: *std.testing.TmpDir,
+    file_name: []const u8,
+    body: []const u8,
+) ![]const u8 {
+    try tmp.dir.createDirPath(io, "registry");
+    const sub = try std.fmt.allocPrint(arena, "registry/{s}", .{file_name});
+    try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = body });
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &buf);
+    return arena.dupe(u8, buf[0..n]);
+}
+
+test "Catalog 只有内置条目时与 loadAll 一致" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cat = try Catalog.loadBuiltins(arena);
+    try testing.expectEqual(sources.len, cat.count());
+    try testing.expectEqual(@as(usize, 0), cat.warnings.len);
+    _ = try cat.find("zls");
+}
+
+test "用户 registry 同名覆盖内置条目" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const home = try writeUserRegistry(arena, io, &tmp, "zls.yaml",
+        \\name: zls
+        \\repo: zigtools/zls
+        \\binary_path: zls
+        \\asset_template: "zls-{{arch}}-{{os}}.tar.xz"
+        \\default_args: ["--override-flag"]
+        \\
+    );
+
+    const cat = try Catalog.load(arena, io, home);
+    try testing.expectEqual(sources.len, cat.count()); // 覆盖不增加条目
+    const zls = try cat.find("zls");
+    try testing.expectEqual(@as(usize, 1), zls.default_args.len);
+    try testing.expectEqualStrings("--override-flag", zls.default_args[0]);
+}
+
+test "用户 registry 新增不冲突的 LSP" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const home = try writeUserRegistry(arena, io, &tmp, "mylsp.yaml",
+        \\name: mylsp
+        \\repo: someone/mylsp
+        \\binary_path: bin/mylsp
+        \\asset_template: "mylsp-{{version}}.tar.gz"
+        \\
+    );
+
+    const cat = try Catalog.load(arena, io, home);
+    try testing.expectEqual(sources.len + 1, cat.count());
+    const m = try cat.find("mylsp");
+    try testing.expectEqualStrings("someone/mylsp", m.repo);
+    try testing.expectEqualStrings("bin/mylsp", m.binary_path);
+}
+
+test "用户 registry 写坏时只记 warning，内置条目照常可用" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const home = try writeUserRegistry(arena, io, &tmp, "broken.yaml",
+        "name: broken\nrepo: x/y\n", // 缺 binary_path
+    );
+
+    const cat = try Catalog.load(arena, io, home);
+    try testing.expectEqual(@as(usize, 1), cat.warnings.len);
+    try testing.expect(std.mem.endsWith(u8, cat.warnings[0].file, "broken.yaml"));
+    try testing.expectEqual(sources.len, cat.count());
+    _ = try cat.find("zls");
+}
+
+test "非 .yaml 文件被忽略" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const home = try writeUserRegistry(arena, io, &tmp, "notes.txt", "not a registry");
+    const cat = try Catalog.load(arena, io, home);
+    try testing.expectEqual(@as(usize, 0), cat.warnings.len);
+    try testing.expectEqual(sources.len, cat.count());
+}
+
+test "rust-analyzer 用 arch_map 渲染 target triple" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ra = try find(arena, "rust-analyzer");
+    try testing.expectEqual(InstallType.github_release, ra.install_type);
+
+    const amd64 = try assetName(arena, ra, "2026-11-30", .linux, .amd64);
+    try testing.expectEqualStrings("rust-analyzer-x86_64-unknown-linux-gnu.gz", amd64);
+
+    const arm64 = try assetName(arena, ra, "2026-11-30", .linux, .arm64);
+    try testing.expectEqualStrings("rust-analyzer-aarch64-unknown-linux-gnu.gz", arm64);
+
+    // 日期型 tag 不做特殊处理，原样进二进制路径
+    try testing.expectEqualStrings("rust-analyzer", try binaryRelPath(arena, ra, "2026-11-30", .linux, .amd64));
 }

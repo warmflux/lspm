@@ -516,8 +516,11 @@ lspm resolve gopls --format json
 | 进阶：工作区配置 | ✅ | `workspace.zig`：从 CWD 向上找 `.lspm.yaml`，三层合并（registry ← 全局 ← 工作区） |
 | 进阶：Shell 补全 | ✅ | `completions.zig`：bash / zsh / fish，LSP 名单编译期取自 registry |
 | 进阶：断点续传 | ✅ | `Range` 续传 + `.part` 临时文件 + 校验后才原子改名 |
+| 进阶：自定义 registry | ✅ | `~/.lspm/registry/*.yaml` 按 name 覆盖内置；坏文件只告警不阻断 |
+| 进阶：`.gz` 单文件 | ✅ | 支持非 tar 的 gzip 资产（解压后即二进制），据此新增 rust-analyzer |
+| 进阶：`lock --rebuild` | ✅ | 扫描 `servers/` 从磁盘重建丢失的记录，缓存还在则复算 sha256 |
 
-测试：`zig build test` 89/89 通过（Debug，含 `std.testing.allocator` 泄漏检查）。
+测试：`zig build test` 103/103 通过（Debug，含 `std.testing.allocator` 泄漏检查）。
 
 端到端实测（2026-12-02，`LSPM_HOME=<项目>/.e2e/home`）：
 
@@ -527,6 +530,7 @@ lspm resolve gopls --format json
 | zls 0.17.0 | `.tar.xz` | 下载 3.9 MB → 解压 → 二进制 `--version` 输出 `0.17.0` |
 | clangd 23.1.0 | `.zip` | 下载 118 MB → 解压 → 二进制 `--version` 输出 `clangd version 23.1.0` |
 | gopls 0.24.0 | `go install` | 5 秒完成 → 二进制 `version` 输出 `golang.org/x/tools/gopls v0.24.0` |
+| rust-analyzer 2026-11-30 | `.gz` 单文件 | 下载 15.8 MB → 解压改名 → 二进制 `--version` 输出 `rust-analyzer 0.3.3138-standalone` |
 
 `doctor` 实测：四个 LSP 全部 `OK` 并打印版本行；手动移走 zls 二进制后显示 `MISSING` 且退出码 1。
 `gc` 实测：识别孤儿版本目录与 `.tmp-*` 残留 → dry-run 列出 → `--force` 删除 → 再跑「无需清理」。
@@ -567,8 +571,10 @@ Shell 补全实测：`completions bash` 通过 `bash -n` 语法检查；模拟 T
 
 | 项 | 说明 |
 |---|---|
-| 自定义 registry | `~/.lspm/registry/*.yaml` 覆盖内置 |
+| 非 Linux 平台 | `platform.Os` 只有 `.linux`；macOS / Windows 未支持 |
+| arm64 实测 | 代码路径完整（`arch_map`），但只在 x86_64 上跑过 |
 | `build-from-source` | cargo / npm 类 LSP（当前 registry 未登记） |
+| `doctor` 并行探测 | 现在是串行 5 秒超时，LSP 多时偏慢 |
 | zsh / fish 补全校验 | 本机未装这两个 shell，生成脚本只做了内容检查 |
 
 > 已完成：HTTP 代理（`global.proxy` 注入 `std.http.Client`，含环境变量回退）、
@@ -576,4 +582,6 @@ Shell 补全实测：`completions bash` 通过 `bash -n` 语法检查；模拟 T
 > `doctor` 双探活（`--version` / `version` 子命令）、
 > 锁文件损坏检测（`LockCorrupt` 不再静默清空）、配置解析失败警告、
 > 工作区局部配置（`.lspm.yaml` 向上查找 + 三层合并）、
-> Shell 补全（bash / zsh / fish）、断点续传（`Range` + `.part`）。
+> Shell 补全（bash / zsh / fish）、断点续传（`Range` + `.part`）、
+> 自定义 registry 覆盖、`.gz` 单文件资产、`lock --rebuild`、
+> 版本号 `v` 前缀自动重试与准确的错误提示。

@@ -1,0 +1,11 @@
+name: rust-analyzer
+display_name: Rust Analyzer
+os_support: [linux]
+install_type: github-release
+repo: rust-lang/rust-analyzer
+asset_template: "rust-analyzer-{{arch}}.gz"
+binary_path: rust-analyzer
+arch_map:
+  amd64: x86_64-unknown-linux-gnu
+  arm64: aarch64-unknown-linux-gnu
+checksum_type: sha256
