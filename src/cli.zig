@@ -642,11 +642,24 @@ fn cmdDoctor(ctx: Context, args: []const [:0]const u8) !u8 {
 
     var unhealthy: usize = 0;
 
-    // 探测方式由 registry 决定；锁里存在但 registry 里已没有的条目走默认探测
+    // 探测方式由 registry 决定。查不到就走默认探测，但要吼一声：
+    // 这通常意味着当前 lspm 比 lock 里的条目旧（装完新 registry 没重新
+    // 安装 lspm 本体），此时 node 系 server 会被拿 --version 去跑，
+    // 输出一堆崩溃栈，看起来像坏了，其实是探测方式不对。
     const cat = try loadCatalog(ctx, home);
-    const probeMode = struct {
-        fn of(c: registry.Catalog, name: []const u8) registry.ProbeMode {
-            const m = c.find(name) catch return .auto;
+    const lookup = struct {
+        fn of(ctx_: Context, c: registry.Catalog, name: []const u8) !registry.ProbeMode {
+            const m = c.find(name) catch {
+                // 两个 writer 都是 4KB 缓冲，得各自刷一次，
+                // 警告才会落在对应行前面而不是整张表后面
+                try ctx_.out.flush();
+                try ctx_.err.print(
+                    "lspm: 警告: registry 里没有 {s}，按默认方式探测（lspm 是否该更新了？）\n",
+                    .{name},
+                );
+                try ctx_.err.flush();
+                return .auto;
+            };
             return m.probe_mode;
         }
     }.of;
@@ -657,7 +670,8 @@ fn cmdDoctor(ctx: Context, args: []const [:0]const u8) !u8 {
             try ctx.err.print("lspm: '{s}' 未安装\n", .{target});
             return ExitCode.failure;
         };
-        const r = doctor_mod.check(ctx.arena, ctx.io, ctx.gpa, entry.bin, probeMode(cat, target));
+        const mode = try lookup(ctx, cat, target);
+        const r = doctor_mod.check(ctx.arena, ctx.io, ctx.gpa, entry.bin, mode);
         try printDoctor(ctx, target, entry.version, r);
         if (r.status != .healthy) unhealthy += 1;
     } else {
@@ -665,7 +679,8 @@ fn cmdDoctor(ctx: Context, args: []const [:0]const u8) !u8 {
         while (it.next()) |kv| {
             const e = kv.value_ptr.*;
             const name = kv.key_ptr.*;
-            const r = doctor_mod.check(ctx.arena, ctx.io, ctx.gpa, e.bin, probeMode(cat, name));
+            const mode = try lookup(ctx, cat, name);
+            const r = doctor_mod.check(ctx.arena, ctx.io, ctx.gpa, e.bin, mode);
             try printDoctor(ctx, name, e.version, r);
             if (r.status != .healthy) unhealthy += 1;
         }

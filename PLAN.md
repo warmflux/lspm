@@ -525,7 +525,7 @@ lspm resolve gopls --format json
 | 进阶：`bin_links` 多入口 | ✅ | 一个 npm 包暴露多个 server 名（json/css/html 同属 `vscode-langservers-extracted`），只登记一条、其余走别名链接，避免同一包装三份 |
 | 进阶：`use` 版本切换 | ✅ | `lspm use <name>@<version>` 只改 lock 指向 + 重建链接，不下载不重装；复用 `rebuild.adopt()` 的目录还原逻辑 |
 
-测试：`zig build test` 123/123 通过（Debug，含 `std.testing.allocator` 泄漏检查）。
+测试：`zig build test` 125/125 通过（Debug，含 `std.testing.allocator` 泄漏检查）。
 
 端到端实测（2026-12-02，`LSPM_HOME=<项目>/.e2e/home`）：
 
@@ -682,6 +682,21 @@ lspm registry 暂未纳入，仍由 java 扩展自行下载。
 网络：`api.github.com` / `github.com` 直连正常，clangd 118 MB 约 37 秒（~3.1 MB/s）；偶发单次慢（lua-ls 曾 2 分 20 秒），重试即恢复。
 
 > 注：早期 e2e 曾用 `/tmp/lspm-e2e`，该路径位于 tmpfs，WSL 重启后内容被内核清空（`/tmp` 自身时间戳与 systemd-private 目录同期即为证据）。已改用项目内 `.e2e/`，并在 `.gitignore` 中忽略，避免把「tmpfs 被清空」误判为程序缺陷。
+
+### 装 lspm 本体：用 `--prefix`，别手工 copy
+
+lspm 不管理自己，每次升级后要把二进制重新装到 `PATH` 上：
+
+```sh
+zig build -Doptimize=ReleaseFast --prefix ~/.local   # → ~/.local/bin/lspm
+```
+
+漏了这步很难查：`~/.local/bin/lspm` 里还是旧的内嵌 registry，
+`catalog.find("<新条目>")` 查不到就回落到默认探活，于是拿 `--version`
+去跑那些「一启动就要建 LSP 连接」的 node server，doctor 报 FAILED
+外加一整段 `Connection input stream is not set` 崩溃栈（tailwindcss
+还会因为打印整行压缩代码超过 4KB 缓冲而报 `StreamTooLong`）。
+现在这种「registry 里查不到」的情况会先打一条警告，直接指向真因。
 
 ### 与原计划的偏差（重要）
 

@@ -85,15 +85,7 @@ fn probe(
         .stdout_limit = Io.Limit.limited(4096),
         .stderr_limit = Io.Limit.limited(4096),
         .timeout = .{ .duration = .{ .raw = Io.Duration.fromSeconds(timeout_sec), .clock = .awake } },
-    }) catch |e| {
-        const status: Status = switch (e) {
-            error.Timeout => .timeout,
-            error.FileNotFound => .missing,
-            error.AccessDenied => .not_executable,
-            else => .failed,
-        };
-        return .{ .status = status, .detail = arena.dupe(u8, @errorName(e)) catch "?" };
-    };
+    }) catch |e| return spawnFailure(arena, e);
     defer gpa.free(result.stdout);
     defer gpa.free(result.stderr);
 
@@ -115,6 +107,25 @@ fn firstLine(text: []const u8) []const u8 {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     const end = std.mem.indexOfScalar(u8, trimmed, '\n') orelse trimmed.len;
     return std.mem.trim(u8, trimmed[0..end], " \t\r");
+}
+
+/// 把启动失败的错误翻译成状态 + 给人看的话。
+///
+/// 特别处理 `StreamTooLong`：输出超过 4KB 说明这二进制根本不认这个参数、
+/// 直接开喷了（node 系 server 拿 `--version` 去跑就会打印整段崩溃栈）。
+/// 裸的错误名对用户没有意义。
+fn spawnFailure(arena: std.mem.Allocator, e: anyerror) Result {
+    const status: Status = switch (e) {
+        error.Timeout => .timeout,
+        error.FileNotFound => .missing,
+        error.AccessDenied => .not_executable,
+        else => .failed,
+    };
+    const detail: []const u8 = switch (e) {
+        error.StreamTooLong => "输出超过 4KB（该二进制可能不认 --version）",
+        else => arena.dupe(u8, @errorName(e)) catch "?",
+    };
+    return .{ .status = status, .detail = detail };
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +175,31 @@ test "退出码非 0 判定为 failed" {
 
     const r = check(arena, testing.io, testing.allocator, "/bin/false", .auto);
     try testing.expectEqual(Status.failed, r.status);
+}
+
+test "输出超过上限时报 failed，并翻译成可读提示" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const r = spawnFailure(arena, error.StreamTooLong);
+    try testing.expectEqual(Status.failed, r.status);
+    try testing.expect(std.mem.indexOf(u8, r.detail, "4KB") != null);
+}
+
+test "启动失败的错误映射到对应状态" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqual(Status.timeout, spawnFailure(arena, error.Timeout).status);
+    try testing.expectEqual(Status.missing, spawnFailure(arena, error.FileNotFound).status);
+    try testing.expectEqual(Status.not_executable, spawnFailure(arena, error.AccessDenied).status);
+
+    // 没专门翻译的错误保留原名，便于排查
+    const other = spawnFailure(arena, error.Unexpected);
+    try testing.expectEqual(Status.failed, other.status);
+    try testing.expectEqualStrings("Unexpected", other.detail);
 }
 
 test "probe=none 只做静态校验，不执行二进制" {
