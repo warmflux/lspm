@@ -542,6 +542,7 @@ digest 校验实测：三个 GitHub LSP 的 lock 哈希与 API `assets[].digest`
 镜像源实测：`global.mirror` 设为 `https://mirror.invalid/` 后 URL 变为 `https://mirror.invalid/https://github.com/...`，失败时提示「域名解析失败（DNS），检查网络或镜像地址」。
 代理实测：`global.proxy: http://127.0.0.1:1` → 0.02 秒「连接被拒绝」（证明请求确实走了代理而非直连）；清空配置后 `https_proxy` 环境变量同样生效；两者都为空时直连正常。
 断点续传实测：把缓存截断到 1 MB 并改名 `*.part` 后重装 → 打印「resume 从第 1048576 字节继续」→ 续传后哈希校验通过、`.part` 自动消失；把 `.part` 换成 1 MB 全零（内容错误）→ 校验失败后整份丢弃重下，最终仍安装成功且无残留。
+残片清理实测：残片名只取资产名、不含版本，跨版本会串味。装 zls 0.16.1 时撞上一个 339 字节的脏 `.part`，续传拿错位内容、三次重试全耗尽才报 `RangeNotHonored`；清掉 `.part` 后一次就过。修法：`fetchToFile` 加 `discard_partial` 开关，`install` 侧传 `!reuse_cache || cache_dirty`。三条路径实测——脏残片 + `--no-cache` → 无 resume、一次成功；脏缓存 + 脏残片 → 打印「cache 校验失败，重新下载」后成功；只有残片没有正式缓存 → 仍先 resume，校验不过再丢弃重下，最终文件 sha 与 lock 一致。
 工作区配置实测：`.e2e/ws-proj/.lspm.yaml` 里的 `args`/`env`/`settings` 在项目根与 `src/deep/` 三层子目录下均生效；同时存在全局 `config.yaml` 时，`ZLS_MODE` 取工作区值、`GLOBAL_ONLY` 从全局保留、`settings` 整体替换。
 Shell 补全实测：`completions bash` 通过 `bash -n` 语法检查；模拟 Tab 后一级命令、`install z` → `zls`、`install --` → 两个选项、`resolve --format` → `json text`、`completions` → `bash zsh fish` 均正确。zsh/fish 本机未安装，仅做输出内容检查，未做语法校验。
 锁文件健壮性实测：把 `lock.json` 改成非法 JSON / `[]` / `{"servers":42}` / 单条记录非对象 → 均报 `LockCorrupt` 并打印「锁文件已损坏…建议先备份」，**不再静默返回空锁**（原实现会在此后的 `save()` 里把所有记录抹掉）。
@@ -550,6 +551,30 @@ npm-install 实测：`bash-language-server` → `5.8.1`、`pyright` → `1.1.414
 npm 全量实测（node 系 6 个 server）：`yaml-language-server` 2.0.0、`emmet-language-server` 2.8.0、`tailwindcss-language-server` 0.16.0、`json-language-server` 4.10.0，全部 `doctor` OK。
 **踩坑**：`@zed-industries/vscode-langservers-extracted` 4.10.8 那次 npm 发布是坏的——`files` 只声明 `packages/` 和 `bin/`，但 bin 脚本 `require('../lib/json-language-server/node/jsonServerMain.js')`，而 `lib/` 没进包（`packages/` 里只有 `html`），装完直接 `Cannot find module` 退出 1。改用官方 `vscode-langservers-extracted`（Zed 自己也是用它，4.10.0）后正常。
 Neovim 端到端实测：`clangd` / `gopls` / `lua_ls` / `rust_analyzer` / `bashls` / `pyright` 六个 server 的 `cmd` 全部指向 `~/.lspm/...`，`initialized=true`，`textDocument/documentSymbol` 分别返回 3/3/3/3/2/2 个符号（clangd/gopls/lua_ls/rust_analyzer 的 `server_info` 分别自报 23.1.0 / v0.24.0 / sumneko.lua 3.19.2 / 0.3.3138-standalone）。
+
+### 版本从哪来：registry 不锁版本，实时查上游
+
+registry 的 YAML 里**没有版本字段**，版本永远是安装时现查的：
+
+| 场景 | 走的端点 | 结果 |
+|---|---|---|
+| 不带 `--version` | `GET /repos/<repo>/releases/latest` | 上游最新**正式版**（跳过 prerelease） |
+| `--version X` | `GET /repos/<repo>/releases/tags/X` | 该 tag 原样，**不区分 prerelease** |
+| `lspm upgrade` | 同 `releases/latest` | 只跟正式版 |
+
+`--version` 写不写 `v` 前缀都行：404 时用 `registry.altTag()` 换另一种写法再试一次，
+两种都不存在才报 `VersionNotFound`（提示「带不带 v 前缀都试过了」）。
+
+装到 `servers/<name>@<ver>/`，所以**多版本可以在磁盘上并存**；但 lock 是
+`name → 一条记录` 的映射，`~/.lspm/bin/<name>` 只指向其中一个，切换靠重装对应版本。
+
+装不到的情况只有一类：**上游根本没发 release**。比如 zls 的 master 开发构建走
+CI artifacts，不是 release，lspm 只认 release，这类装不了。只要上游发了 tag
+（哪怕标成 prerelease），`--version` 就能装。
+
+实测（2026-12-02）：zls 上游 release 列表最新是 `0.17.0`，没有 `0.18.0`，
+`--version 0.18.0` 明确报「指定的版本在上游不存在」；`--version 0.16.1` 下载
+4016540 字节、安装成功，`list` 显示 `0.16.1`。
 
 ### 编辑器集成：为什么需要 `~/.lspm/bin`
 
