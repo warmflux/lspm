@@ -1,0 +1,10 @@
+{
+  "name": "gopls",
+  "displayName": "gopls (Go Language Server)",
+  "method": "go-install",
+  "package": "golang.org/x/tools/gopls",
+  "binaryPath": "gopls",
+  "defaultEnv": {
+    "GO111MODULE": "on"
+  }
+}

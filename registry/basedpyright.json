@@ -1,0 +1,8 @@
+{
+  "name": "basedpyright",
+  "displayName": "basedpyright (Python Language Server)",
+  "method": "npm",
+  "package": "basedpyright",
+  "binaryPath": "basedpyright-langserver",
+  "defaultArgs": ["--stdio"]
+}

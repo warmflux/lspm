@@ -1,0 +1,39 @@
+{
+  "name": "zls",
+  "displayName": "zls (Zig Language Server)",
+  "method": "github-release",
+  "repo": "zigtools/zls",
+  "binaryPath": "zls",
+  "platforms": {
+    "linux/amd64": {
+      "asset": "zls-x86_64-linux.tar.xz",
+      "archive": "tar.xz",
+      "binary": "zls"
+    },
+    "linux/arm64": {
+      "asset": "zls-aarch64-linux.tar.xz",
+      "archive": "tar.xz",
+      "binary": "zls"
+    },
+    "darwin/amd64": {
+      "asset": "zls-x86_64-macos.tar.xz",
+      "archive": "tar.xz",
+      "binary": "zls"
+    },
+    "darwin/arm64": {
+      "asset": "zls-aarch64-macos.tar.xz",
+      "archive": "tar.xz",
+      "binary": "zls"
+    },
+    "windows/amd64": {
+      "asset": "zls-x86_64-windows.zip",
+      "archive": "zip",
+      "binary": "zls.exe"
+    },
+    "windows/arm64": {
+      "asset": "zls-aarch64-windows.zip",
+      "archive": "zip",
+      "binary": "zls.exe"
+    }
+  }
+}

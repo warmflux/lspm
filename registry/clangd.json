@@ -1,0 +1,35 @@
+{
+  "name": "clangd",
+  "displayName": "clangd (C/C++ Language Server)",
+  "method": "github-release",
+  "repo": "clangd/clangd",
+  "binaryPath": "clangd_{{version}}/bin/clangd",
+  "defaultArgs": [],
+  "platforms": {
+    "linux/amd64": {
+      "asset": "clangd-linux-{{version}}.zip",
+      "archive": "zip",
+      "binary": "clangd_{{version}}/bin/clangd"
+    },
+    "linux/arm64": {
+      "asset": "clangd-linux-{{version}}.zip",
+      "archive": "zip",
+      "binary": "clangd_{{version}}/bin/clangd"
+    },
+    "darwin/amd64": {
+      "asset": "clangd-mac-{{version}}.zip",
+      "archive": "zip",
+      "binary": "clangd_{{version}}/bin/clangd"
+    },
+    "darwin/arm64": {
+      "asset": "clangd-mac-{{version}}.zip",
+      "archive": "zip",
+      "binary": "clangd_{{version}}/bin/clangd"
+    },
+    "windows/amd64": {
+      "asset": "clangd-windows-{{version}}.zip",
+      "archive": "zip",
+      "binary": "clangd_{{version}}/bin/clangd.exe"
+    }
+  }
+}
